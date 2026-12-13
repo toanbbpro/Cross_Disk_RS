@@ -890,10 +890,7 @@ name = "crossdisk-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "crossdisk-apfs",
  "crossdisk-core",
- "crossdisk-ext4",
- "crossdisk-hfs",
  "crossdisk-winfsp",
  "winfsp",
 ]
@@ -932,10 +929,10 @@ version = "0.1.0"
 name = "crossdisk-winfsp"
 version = "0.1.0"
 dependencies = [
- "crossdisk-apfs",
  "crossdisk-core",
  "crossdisk-ext4",
- "crossdisk-hfs",
+ "crossdisk-testkit",
+ "windows-sys 0.61.2",
  "winfsp",
 ]
 

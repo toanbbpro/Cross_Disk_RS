@@ -1,3 +1,8 @@
-pub fn init_check() -> Result<winfsp::FspInit, winfsp::FspError> {
-    winfsp::winfsp_init()
-}
+pub mod context;
+pub mod init;
+pub mod mount;
+pub mod opener;
+
+pub use init::{WINFSP_MISSING_MSG, find_winfsp_dll, init_winfsp, is_process_elevated};
+pub use mount::{MountHandle, mount};
+pub use opener::open_filesystem;
