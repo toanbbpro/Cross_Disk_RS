@@ -31,6 +31,7 @@ pub struct ReleaseAssetInfo {
     pub msi_name: String,
     pub msi_url: String,
     pub msi_size: u64,
+    pub msi_sha256: Option<String>,
     pub sha256_url: Option<String>,
     pub html_url: String,
 }
@@ -311,7 +312,7 @@ pub fn parse_release_json(json: &str) -> Result<Option<ReleaseAssetInfo>, String
         return Ok(None);
     };
 
-    let mut msi: Option<(String, String, u64)> = None;
+    let mut msi: Option<(String, String, u64, Option<String>)> = None;
     let mut sha_url: Option<String> = None;
     for asset in assets {
         let Some(name) = asset.field("name").and_then(JsonVal::as_str) else {
@@ -325,13 +326,19 @@ pub fn parse_release_json(json: &str) -> Result<Option<ReleaseAssetInfo>, String
         };
         let size = asset.field("size").and_then(JsonVal::as_u64).unwrap_or(0);
         if name.to_ascii_lowercase().ends_with(".msi") && msi.is_none() {
-            msi = Some((name.to_string(), url.to_string(), size));
+            let digest_sha = asset
+                .field("digest")
+                .and_then(JsonVal::as_str)
+                .and_then(|d| d.strip_prefix("sha256:"))
+                .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|h| h.to_ascii_lowercase());
+            msi = Some((name.to_string(), url.to_string(), size, digest_sha));
         } else if name.eq_ignore_ascii_case("SHA256SUMS.txt") {
             sha_url = Some(url.to_string());
         }
     }
 
-    let Some((msi_name, msi_url, msi_size)) = msi else {
+    let Some((msi_name, msi_url, msi_size, msi_sha256)) = msi else {
         return Ok(None);
     };
 
@@ -342,6 +349,7 @@ pub fn parse_release_json(json: &str) -> Result<Option<ReleaseAssetInfo>, String
         msi_name,
         msi_url,
         msi_size,
+        msi_sha256,
         sha256_url: sha_url,
         html_url,
     }))
@@ -582,7 +590,9 @@ pub fn download_update_msi(
     rel: &ReleaseAssetInfo,
     progress: Arc<(AtomicU64, AtomicU64)>,
 ) -> Result<PathBuf, String> {
-    let expected_sha = if let Some(sha_url) = &rel.sha256_url {
+    let expected_sha = if let Some(s) = &rel.msi_sha256 {
+        Some(s.clone())
+    } else if let Some(sha_url) = &rel.sha256_url {
         let bytes = http_get_bytes(sha_url, None)?;
         let txt = String::from_utf8_lossy(&bytes);
         parse_sha256sums(&txt, &rel.msi_name)
@@ -788,6 +798,7 @@ mod tests {
                 {
                     "name": "CrossDiskRS-v1.2.0-x64.msi",
                     "size": 4567890,
+                    "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
                     "browser_download_url": "https://example.invalid/CrossDiskRS-v1.2.0-x64.msi"
                 },
                 {
@@ -802,6 +813,10 @@ mod tests {
         assert_eq!(info.version, "1.2.0");
         assert_eq!(info.msi_name, "CrossDiskRS-v1.2.0-x64.msi");
         assert_eq!(info.msi_size, 4_567_890);
+        assert_eq!(
+            info.msi_sha256.as_deref(),
+            Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
+        );
         assert_eq!(
             info.sha256_url.as_deref(),
             Some("https://example.invalid/SHA256SUMS.txt")
@@ -878,6 +893,7 @@ mod tests {
             msi_name: msi_name.clone(),
             msi_url: format!("http://127.0.0.1:{port}/app.msi"),
             msi_size: fake_msi.len() as u64,
+            msi_sha256: None,
             sha256_url: Some(format!("http://127.0.0.1:{port}/sha-good")),
             html_url: "http://127.0.0.1/".into(),
         };

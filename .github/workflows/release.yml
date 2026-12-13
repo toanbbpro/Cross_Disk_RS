@@ -80,16 +80,7 @@ jobs:
             $verClean = "1.0.1"
           }
 
-          New-Item -ItemType Directory -Force release_pkg | Out-Null
           New-Item -ItemType Directory -Force release_assets | Out-Null
-
-          Copy-Item -Force .\target\release\CrossDiskRS.exe release_pkg\CrossDiskRS.exe
-          Copy-Item -Force .\target\release\crossdisk.exe release_pkg\crossdisk.exe
-          Copy-Item -Force .\README.md release_pkg\README.md
-          Copy-Item -Force .\LICENSE release_pkg\LICENSE
-
-          Copy-Item -Force .\target\release\CrossDiskRS.exe release_assets\CrossDiskRS.exe
-          Copy-Item -Force .\target\release\crossdisk.exe release_assets\crossdisk.exe
 
           $msiName = "CrossDiskRS-$tag-x64.msi"
           wix build .\installer\CrossDiskRS.wxs `
@@ -104,26 +95,11 @@ jobs:
           }
           Remove-Item -Force release_assets\*.wixpdb -ErrorAction SilentlyContinue
 
-          $zipName = "CrossDiskRS-$tag-portable-windows-x64.zip"
-          Compress-Archive -Path release_pkg\* -DestinationPath "release_assets\$zipName" -Force
-
-          $hashLines = @()
-          foreach ($file in @($msiName, $zipName, "CrossDiskRS.exe", "crossdisk.exe")) {
-            $hash = (Get-FileHash -Path "release_assets\$file" -Algorithm SHA256).Hash.ToLowerInvariant()
-            $hashLines += "$hash  $file"
-          }
-          [System.IO.File]::WriteAllLines(
-            (Join-Path $PWD "release_assets\SHA256SUMS.txt"),
-            $hashLines,
-            (New-Object System.Text.UTF8Encoding($false))
-          )
-
           Get-ChildItem release_assets | Format-Table Name, Length -AutoSize
-          Get-Content release_assets\SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release_assets/*
+          files: release_assets/*.msi
           generate_release_notes: true
           fail_on_unmatched_files: true
