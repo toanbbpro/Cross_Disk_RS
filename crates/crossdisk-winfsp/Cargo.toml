@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 crossdisk-core = { path = "../crossdisk-core" }
 crossdisk-ext4 = { path = "../crossdisk-ext4" }
+crossdisk-hfs = { path = "../crossdisk-hfs" }
 winfsp = { version = "0.13", default-features = false, features = ["delayload", "handle-util"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

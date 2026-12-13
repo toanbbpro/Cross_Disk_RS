@@ -918,6 +918,7 @@ name = "crossdisk-hfs"
 version = "0.1.0"
 dependencies = [
  "crossdisk-core",
+ "crossdisk-testkit",
  "unicode-normalization",
 ]
 
@@ -931,6 +932,7 @@ version = "0.1.0"
 dependencies = [
  "crossdisk-core",
  "crossdisk-ext4",
+ "crossdisk-hfs",
  "crossdisk-testkit",
  "windows-sys 0.61.2",
  "winfsp",

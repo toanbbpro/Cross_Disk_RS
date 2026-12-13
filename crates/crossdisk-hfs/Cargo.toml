@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 crossdisk-core = { path = "../crossdisk-core" }
 unicode-normalization = "0.1"
+
+[dev-dependencies]
+crossdisk-testkit = { path = "../crossdisk-testkit" }
