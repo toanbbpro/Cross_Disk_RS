@@ -1,20 +1,25 @@
 #![windows_subsystem = "windows"]
 
+mod updater;
+mod worker;
+
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crossdisk_core::{
-    BlockDevice, CachedDevice, FileBlockDevice, FsKind, OpenOptions, PartitionScheme,
-    PartitionSlice, WindowsDiskDevice, list_physical_disks, parse_partitions, probe_detailed,
+    BlockDevice, FileBlockDevice, FsKind, PartitionScheme, PartitionSlice, WindowsDiskDevice,
+    list_physical_disks, parse_partitions, probe_detailed,
 };
 use crossdisk_winfsp::{
-    MountHandle, WINFSP_MISSING_MSG, check_apfs_container_protection, init_winfsp,
-    is_process_elevated, mount, open_filesystem,
+    WINFSP_MISSING_MSG, check_apfs_container_protection, init_winfsp, is_process_elevated,
 };
 use eframe::egui;
+use updater::{CURRENT_VERSION, ReleaseAssetInfo, UpdateCheckOutcome};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -22,30 +27,36 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use worker::{ManagedMount, MountRequest};
+
+#[derive(Clone)]
+enum TargetSourceTag {
+    PhysicalDisk(u32),
+    ImageFile(PathBuf),
+}
 
 fn main() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some("--mount-worker") {
+        worker::run_mount_worker();
+    }
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 680.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_inner_size([1000.0, 700.0])
+            .with_min_inner_size([780.0, 540.0])
+            .with_icon(Arc::new(build_app_icon())),
         ..Default::default()
     };
     eframe::run_native(
-        "Cross Disk RS",
+        &format!("Cross Disk RS v{CURRENT_VERSION}"),
         options,
         Box::new(|_cc| Ok(Box::new(CrossDiskApp::new()))),
     )
 }
 
 #[derive(Clone)]
-enum TargetSource {
-    PhysicalDisk(u32),
-    ImageFile(PathBuf),
-}
-
-#[derive(Clone)]
 struct DiscoveredTarget {
-    source: TargetSource,
+    source: TargetSourceTag,
     source_label: String,
     part_index: Option<u32>,
     part_offset: u64,
@@ -61,19 +72,24 @@ struct DiscoveredTarget {
     notes: String,
 }
 
-struct ActiveMount {
-    drive: String,
-    fs_name: String,
-    label: String,
-    read_only: bool,
-    source_desc: String,
-    handle: Option<MountHandle>,
-}
-
 struct PasswordModal {
     target_idx: usize,
     drive: String,
     password: String,
+}
+
+#[derive(Clone)]
+enum UpdateUiState {
+    Checking,
+    UpToDate,
+    Available(ReleaseAssetInfo),
+    Downloading {
+        release: ReleaseAssetInfo,
+        progress: Arc<(AtomicU64, AtomicU64)>,
+    },
+    ReadyToInstall(PathBuf),
+    Installing,
+    Error(String),
 }
 
 struct CrossDiskApp {
@@ -87,8 +103,10 @@ struct CrossDiskApp {
     mount_rw: bool,
     experimental_apfs_rw: bool,
     allow_unjournaled_rw: bool,
-    active_mounts: Vec<ActiveMount>,
+    active_mounts: Vec<ManagedMount>,
+    last_mount_poll: Instant,
     password_modal: Option<PasswordModal>,
+    update_state: Arc<Mutex<UpdateUiState>>,
     logs: Vec<String>,
 }
 
@@ -98,6 +116,7 @@ impl CrossDiskApp {
         let elevated = is_process_elevated();
         let free_drives = list_free_drive_letters();
         let selected_drive = free_drives.last().cloned().unwrap_or_else(|| "Z:".into());
+        let update_state = Arc::new(Mutex::new(UpdateUiState::Checking));
         let mut app = Self {
             winfsp_ok,
             elevated,
@@ -110,15 +129,27 @@ impl CrossDiskApp {
             experimental_apfs_rw: false,
             allow_unjournaled_rw: false,
             active_mounts: Vec::new(),
+            last_mount_poll: Instant::now(),
             password_modal: None,
+            update_state,
             logs: Vec::new(),
         };
         if !winfsp_ok {
             app.log(WINFSP_MISSING_MSG);
         } else {
-            app.log("WinFsp initialized.");
+            app.log(format!(
+                "WinFsp initialized (Cross Disk RS v{CURRENT_VERSION})."
+            ));
+        }
+        app.sync_mounts(false);
+        if !app.active_mounts.is_empty() {
+            app.log(format!(
+                "Reattached {} active background mount(s).",
+                app.active_mounts.len()
+            ));
         }
         app.refresh_all();
+        app.start_update_check();
         app
     }
 
@@ -126,6 +157,60 @@ impl CrossDiskApp {
         self.logs.push(msg.into());
         if self.logs.len() > 200 {
             self.logs.drain(0..self.logs.len() - 200);
+        }
+    }
+
+    fn start_update_check(&self) {
+        *self.update_state.lock().unwrap() = UpdateUiState::Checking;
+        let state = self.update_state.clone();
+        std::thread::spawn(move || {
+            let next = match updater::check_for_updates() {
+                Ok(UpdateCheckOutcome::Available(rel)) => UpdateUiState::Available(rel),
+                Ok(UpdateCheckOutcome::UpToDate) => UpdateUiState::UpToDate,
+                Err(e) => UpdateUiState::Error(e),
+            };
+            *state.lock().unwrap() = next;
+        });
+    }
+
+    fn start_update_download(&self, release: ReleaseAssetInfo) {
+        let progress = Arc::new((AtomicU64::new(0), AtomicU64::new(release.msi_size)));
+        *self.update_state.lock().unwrap() = UpdateUiState::Downloading {
+            release: release.clone(),
+            progress: progress.clone(),
+        };
+        let state = self.update_state.clone();
+        std::thread::spawn(move || {
+            let next = match updater::download_update_msi(&release, progress) {
+                Ok(path) => UpdateUiState::ReadyToInstall(path),
+                Err(e) => UpdateUiState::Error(e),
+            };
+            *state.lock().unwrap() = next;
+        });
+    }
+
+    fn sync_mounts(&mut self, log_drops: bool) {
+        let prev_drives: Vec<String> = self
+            .active_mounts
+            .iter()
+            .map(|m| m.drive.clone())
+            .collect();
+        let (alive, dropped) = worker::discover_active_mounts();
+        let mut changed = prev_drives.len() != alive.len();
+        if log_drops {
+            for d in &dropped {
+                if prev_drives.contains(d) {
+                    self.log(format!(
+                        "Notice: Mount {d} detached (unplugged or closed externally)."
+                    ));
+                    changed = true;
+                }
+            }
+        }
+        self.active_mounts = alive;
+        self.last_mount_poll = Instant::now();
+        if changed {
+            self.refresh_drives();
         }
     }
 
@@ -141,6 +226,7 @@ impl CrossDiskApp {
     }
 
     fn refresh_all(&mut self) {
+        self.sync_mounts(false);
         self.refresh_drives();
         self.targets.clear();
         self.selected_target = None;
@@ -152,7 +238,7 @@ impl CrossDiskApp {
             let dev_arc: Arc<dyn BlockDevice> = Arc::new(dev);
             let source_label = format!("Disk {} — {}", disk.index, disk.model);
             self.scan_device(
-                TargetSource::PhysicalDisk(disk.index),
+                TargetSourceTag::PhysicalDisk(disk.index),
                 &source_label,
                 dev_arc,
             );
@@ -178,13 +264,13 @@ impl CrossDiskApp {
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.display().to_string())
                 );
-                self.scan_device(TargetSource::ImageFile(path), &label, Arc::new(dev));
+                self.scan_device(TargetSourceTag::ImageFile(path), &label, Arc::new(dev));
             }
             Err(e) => self.log(format!("Failed to open image {}: {e}", path.display())),
         }
     }
 
-    fn scan_device(&mut self, source: TargetSource, source_label: &str, dev: Arc<dyn BlockDevice>) {
+    fn scan_device(&mut self, source: TargetSourceTag, source_label: &str, dev: Arc<dyn BlockDevice>) {
         let parts = parse_partitions(dev.as_ref()).unwrap_or_default();
         if parts.is_empty() {
             let mut info = probe_detailed(dev.as_ref());
@@ -286,87 +372,48 @@ impl CrossDiskApp {
             }
         };
 
-        let mut volatile_cache_warn = false;
-        let base_res: crossdisk_core::Result<Arc<dyn BlockDevice>> = match &target.source {
-            TargetSource::PhysicalDisk(disk_idx) => {
-                let range = target.part_index.map(|_| (target.part_offset, target.part_len));
-                WindowsDiskDevice::open_range(&disk_idx.to_string(), writable, range).map(|d| {
-                    if writable && d.has_volatile_write_cache() {
-                        volatile_cache_warn = true;
-                    }
-                    Arc::new(d) as Arc<dyn BlockDevice>
-                })
-            }
-            TargetSource::ImageFile(p) => {
-                FileBlockDevice::open(p, writable).map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
-            }
+        let (is_disk, target_str) = match &target.source {
+            TargetSourceTag::PhysicalDisk(disk_idx) => (true, disk_idx.to_string()),
+            TargetSourceTag::ImageFile(p) => (false, p.display().to_string()),
         };
-        if volatile_cache_warn {
-            self.log(
-                "Warning: target disk reports volatile write-caching enabled; always wait for Explorer copy to finish.",
-            );
-        }
-        let base = match base_res {
-            Ok(b) => b,
-            Err(e) => {
-                self.log(format!("Open device failed: {e}"));
-                return;
-            }
+
+        let req = MountRequest {
+            is_disk,
+            target: target_str,
+            source_desc: format!("{} ({})", target.source_label, target.scheme_label),
+            part_offset: target.part_index.map(|_| target.part_offset),
+            part_len: target.part_len,
+            fs_kind: target.fs_kind,
+            drive: drive.clone(),
+            writable,
+            experimental_apfs_rw: self.experimental_apfs_rw,
+            allow_unjournaled_rw: self.allow_unjournaled_rw,
+            password,
         };
-        let cached: Arc<dyn BlockDevice> = Arc::new(CachedDevice::new(base, 256));
-        let dev: Arc<dyn BlockDevice> = if target.part_index.is_some() {
-            match PartitionSlice::new(cached, target.part_offset, target.part_len) {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    self.log(format!("Partition slice failed: {e}"));
-                    return;
+
+        match worker::spawn_mount(&req) {
+            Ok(mounted) => {
+                if mounted.volatile_cache {
+                    self.log(
+                        "Warning: target disk reports volatile write-caching enabled; always wait for Explorer copy to finish.",
+                    );
                 }
-            }
-        } else {
-            cached
-        };
-
-        let fs = match open_filesystem(
-            dev,
-            Some(target.fs_kind),
-            &OpenOptions {
-                writable,
-                password,
-                experimental_apfs_rw: self.experimental_apfs_rw,
-                allow_unjournaled_rw: self.allow_unjournaled_rw,
-            },
-        ) {
-            Ok(fs) => fs,
-            Err(e) => {
-                self.log(format!("Mount open failed: {e}"));
-                return;
-            }
-        };
-
-        let vol = fs.volume();
-        match mount(fs, &drive) {
-            Ok(handle) => {
                 self.log(format!(
-                    "Mounted {} ({}) at {drive} [{}]",
-                    vol.label,
-                    vol.fs_name,
-                    if vol.read_only { "RO" } else { "RW" }
+                    "Mounted {} ({}) at {} [{}] (detached worker PID {})",
+                    mounted.label,
+                    mounted.fs_name,
+                    mounted.drive,
+                    if mounted.read_only { "RO" } else { "RW" },
+                    mounted.pid
                 ));
-                if let Some(n) = &vol.notes {
-                    self.log(format!("  Note: {n}"));
+                if !mounted.notes.is_empty() {
+                    self.log(format!("  Note: {}", mounted.notes));
                 }
-                self.active_mounts.push(ActiveMount {
-                    drive,
-                    fs_name: vol.fs_name,
-                    label: vol.label,
-                    read_only: vol.read_only,
-                    source_desc: format!("{} ({})", target.source_label, target.scheme_label),
-                    handle: Some(handle),
-                });
+                self.active_mounts.push(mounted);
                 self.refresh_drives();
             }
             Err(e) => {
-                self.log(format!("WinFsp mount failed on {drive}: {e}"));
+                self.log(format!("Mount failed on {drive}: {e}"));
             }
         }
     }
@@ -375,11 +422,12 @@ impl CrossDiskApp {
         if index >= self.active_mounts.len() {
             return;
         }
-        let mut item = self.active_mounts.remove(index);
-        if let Some(handle) = item.handle.take() {
-            match handle.unmount() {
-                Ok(()) => self.log(format!("Unmounted {} cleanly.", item.drive)),
-                Err(e) => self.log(format!("Unmount error on {}: {e}", item.drive)),
+        let item = self.active_mounts.remove(index);
+        match worker::request_unmount(&item) {
+            Ok(()) => self.log(format!("Unmounted {} cleanly.", item.drive)),
+            Err(e) => {
+                self.log(format!("Unmount error on {}: {e}", item.drive));
+                self.sync_mounts(false);
             }
         }
         self.refresh_drives();
@@ -394,30 +442,121 @@ impl CrossDiskApp {
 
 impl eframe::App for CrossDiskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let mut disconnected_indices = Vec::new();
-        for (i, m) in self.active_mounts.iter().enumerate() {
-            if m.handle.as_ref().is_some_and(|h| h.is_disconnected()) {
-                disconnected_indices.push(i);
-            }
-        }
-        for i in disconnected_indices.into_iter().rev() {
-            let mut item = self.active_mounts.remove(i);
-            let drive = item.drive.clone();
-            if let Some(handle) = item.handle.take() {
-                let _ = handle.unmount();
-            }
-            self.log(format!(
-                "Warning: Device for {drive} was unplugged without Unmount — I/O locked and {drive} detached safely."
-            ));
-            self.refresh_drives();
+        if self.last_mount_poll.elapsed() >= Duration::from_millis(1500) {
+            self.sync_mounts(true);
         }
         if !self.active_mounts.is_empty() {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
+
+        let upd = self.update_state.lock().unwrap().clone();
+        match &upd {
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. } => {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+            UpdateUiState::ReadyToInstall(msi_path) => {
+                let p = msi_path.clone();
+                *self.update_state.lock().unwrap() = UpdateUiState::Installing;
+                self.log("Launching MSI installer and restarting Cross Disk RS...");
+                if let Err(e) = updater::spawn_msi_updater_and_exit(&p, self.elevated) {
+                    self.log(format!("Auto-update failed: {e}"));
+                    *self.update_state.lock().unwrap() = UpdateUiState::Error(e);
+                }
+            }
+            _ => {}
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Cross Disk RS — APFS / HFS+ / Ext2-4 Mounter");
+            ui.horizontal(|ui| {
+                ui.heading(format!(
+                    "Cross Disk RS v{CURRENT_VERSION} — APFS / HFS+ / Ext2-4 Mounter"
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let busy = matches!(
+                        upd,
+                        UpdateUiState::Checking
+                            | UpdateUiState::Downloading { .. }
+                            | UpdateUiState::Installing
+                    );
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                        .clicked()
+                    {
+                        self.start_update_check();
+                    }
+                    match &upd {
+                        UpdateUiState::Checking => {
+                            ui.spinner();
+                            ui.label("Checking updates...");
+                        }
+                        UpdateUiState::UpToDate => {
+                            ui.weak("Up to date");
+                        }
+                        UpdateUiState::Error(e) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(230, 140, 80),
+                                format!("Update check error: {e}"),
+                            );
+                        }
+                        _ => {}
+                    }
+                });
+            });
             ui.add_space(4.0);
+
+            match &upd {
+                UpdateUiState::Available(rel) => {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(28, 72, 118))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let size_mib = if rel.msi_size > 0 {
+                                    format!(" ({:.1} MiB)", rel.msi_size as f64 / (1024.0 * 1024.0))
+                                } else {
+                                    String::new()
+                                };
+                                ui.colored_label(
+                                    egui::Color32::WHITE,
+                                    format!(
+                                        "New update available: v{}{size_mib}. Mounted drives stay active during upgrade.",
+                                        rel.version
+                                    ),
+                                );
+                                if ui.button("Update & Restart Now").clicked() {
+                                    self.start_update_download(rel.clone());
+                                }
+                                if ui.button("Release Notes").clicked() {
+                                    open_url_in_browser(&rel.html_url);
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                UpdateUiState::Downloading { release, progress } => {
+                    let done = progress.0.load(Ordering::Acquire);
+                    let total = progress.1.load(Ordering::Acquire);
+                    let frac = if total > 0 {
+                        (done as f32 / total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(28, 72, 118))
+                        .inner_margin(8.0)
+                        .show(ui, |ui| {
+                            ui.label(format!(
+                                "Downloading {} ({:.2} / {:.2} MiB)...",
+                                release.msi_name,
+                                done as f64 / (1024.0 * 1024.0),
+                                total as f64 / (1024.0 * 1024.0)
+                            ));
+                            ui.add(egui::ProgressBar::new(frac).show_percentage());
+                        });
+                    ui.add_space(4.0);
+                }
+                _ => {}
+            }
 
             if !self.winfsp_ok {
                 egui::Frame::NONE
@@ -553,7 +692,13 @@ impl eframe::App for CrossDiskApp {
             });
 
             ui.separator();
-            ui.label(egui::RichText::new("Mounted Drives").strong());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Mounted Drives").strong());
+                ui.weak("(drives stay mounted if you close this window)");
+                if !self.active_mounts.is_empty() && ui.button("Unmount All").clicked() {
+                    self.unmount_all();
+                }
+            });
             let mut unmount_idx = None;
             egui::Grid::new("mounted_grid")
                 .striped(true)
@@ -614,9 +759,37 @@ impl eframe::App for CrossDiskApp {
             self.try_mount_selected(Some(pw));
         }
     }
+}
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.unmount_all();
+fn build_app_icon() -> egui::IconData {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    let center = (size as f32 - 1.0) * 0.5;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let i = (y * size + x) * 4;
+            if dist <= 14.5 {
+                let (r, g, b) = if dist <= 4.0 {
+                    (24, 30, 42)
+                } else if dist <= 11.2 {
+                    (226, 98, 42)
+                } else {
+                    (36, 48, 68)
+                };
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+    egui::IconData {
+        rgba,
+        width: size as u32,
+        height: size as u32,
     }
 }
 
@@ -645,9 +818,10 @@ fn format_size(bytes: u64) -> String {
 
 fn pick_image_dialog() -> Option<PathBuf> {
     let mut buf = vec![0u16; 1024];
-    let filter: Vec<u16> = "Disk Images (*.img;*.dmg;*.raw)\0*.img;*.dmg;*.raw\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter: Vec<u16> =
+        "Disk Images (*.img;*.dmg;*.raw)\0*.img;*.dmg;*.raw\0All Files (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.lpstrFilter = filter.as_ptr();
@@ -660,6 +834,21 @@ fn pick_image_dialog() -> Option<PathBuf> {
     }
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])))
+}
+
+fn open_url_in_browser(url: &str) {
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 fn restart_elevated() {

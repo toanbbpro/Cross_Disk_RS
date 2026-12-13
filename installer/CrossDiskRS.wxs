@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Cross Disk RS"
+           Manufacturer="Cross Disk RS"
+           Version="$(var.Version)"
+           UpgradeCode="D9E4A7B2-6C51-4F83-9A2E-1B3C5D7E9F01"
+           Scope="perMachine"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="CrossDiskRS.ico" SourceFile="$(var.RepoRoot)\installer\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="CrossDiskRS.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/toanbbpro/Cross_Disk_RS" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/toanbbpro/Cross_Disk_RS" />
+
+    <!-- Preserve previous install directory during upgrades -->
+    <Property Id="PREVIOUSINSTALLFOLDER">
+      <RegistrySearch Id="FindPreviousInstallFolder"
+                      Root="HKLM"
+                      Key="Software\CrossDiskRS"
+                      Name="InstallDir"
+                      Type="raw"
+                      Bitness="always64" />
+    </Property>
+    <SetDirectory Id="INSTALLFOLDER"
+                  Value="[PREVIOUSINSTALLFOLDER]"
+                  Condition="PREVIOUSINSTALLFOLDER" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Cross Disk RS" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppMenuFolder" Name="Cross Disk RS" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="ProductFeature" Title="Cross Disk RS" Level="1">
+      <ComponentGroupRef Id="AppComponents" />
+    </Feature>
+
+    <!-- Standard InstallDir wizard: Welcome -> License Agreement (GPL v3) -> Install Folder -> Progress -> Finish -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.RepoRoot)\installer\license.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Cross Disk RS" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <CustomAction Id="LaunchApplication"
+                  FileRef="CrossDiskRSExe"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Return="asyncNoWait"
+                  Impersonate="yes" />
+
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT REMOVE~=&quot;ALL&quot;" />
+    </UI>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppComponents" Directory="INSTALLFOLDER">
+      <Component Id="GuiExeComponent" Guid="3F8A21C4-91B0-4B6D-8F4E-5A1D2C3E4F01">
+        <File Id="CrossDiskRSExe" Source="$(var.BinDir)\CrossDiskRS.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="AppMenuFolder"
+                    Name="Cross Disk RS"
+                    Description="Mount Linux Ext2/3/4, Apple HFS+/HFSX, and APFS drives"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="CrossDiskRS.ico" />
+          <Shortcut Id="DesktopShortcut"
+                    Directory="DesktopFolder"
+                    Name="Cross Disk RS"
+                    Description="Mount Linux Ext2/3/4, Apple HFS+/HFSX, and APFS drives"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="CrossDiskRS.ico" />
+        </File>
+      </Component>
+
+      <Component Id="CliExeComponent" Guid="3F8A21C4-91B0-4B6D-8F4E-5A1D2C3E4F02">
+        <File Id="CrossDiskCliExe" Source="$(var.BinDir)\crossdisk.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="DocsComponent" Guid="3F8A21C4-91B0-4B6D-8F4E-5A1D2C3E4F03">
+        <File Id="ReadmeMd" Source="$(var.RepoRoot)\README.md" />
+        <File Id="LicenseFile" Source="$(var.RepoRoot)\LICENSE" KeyPath="yes" />
+      </Component>
+
+      <Component Id="InstallDirRegistryComponent" Guid="3F8A21C4-91B0-4B6D-8F4E-5A1D2C3E4F04">
+        <RegistryValue Root="HKLM"
+                       Key="Software\CrossDiskRS"
+                       Name="InstallDir"
+                       Type="string"
+                       Value="[INSTALLFOLDER]"
+                       KeyPath="yes" />
+        <Environment Id="AddToSystemPath"
+                     Name="PATH"
+                     Value="[INSTALLFOLDER]"
+                     Permanent="no"
+                     Part="last"
+                     Action="set"
+                     System="yes" />
+      </Component>
+
+      <Component Id="MenuFolderCleanupComponent" Directory="AppMenuFolder" Guid="3F8A21C4-91B0-4B6D-8F4E-5A1D2C3E4F05">
+        <RemoveFolder Id="RemoveAppMenuFolder" Directory="AppMenuFolder" On="uninstall" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\CrossDiskRS"
+                       Name="MenuFolderInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

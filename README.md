@@ -7,8 +7,9 @@ Pure-Rust Windows filesystem driver and native desktop app (`egui`/`eframe`) for
 - **Single runtime dependency:** [WinFsp](https://winfsp.dev/) (`winfsp-x64.dll`, resolved from `HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir` and delay-loaded at startup).
 - **Static CRT (`+crt-static`):** No VC++ Redistributable (`vcruntime140.dll`), no .NET runtime, no WSL2, no Node/Electron/WebView2.
 - **Native GUI & CLI:**
-  - `dist\CrossDiskRS.exe` — Native Windows `eframe`/`egui` (`glow` OpenGL) desktop dashboard with UAC elevation support, physical disk & partition discovery (GPT / MBR / Apple Partition Map), `.img` picker, encrypted APFS password modal, active mount list, and live status log.
-  - `dist\crossdisk.exe` — Command-line utility for probing, mounting, and inspecting disk images and physical partitions.
+  - `CrossDiskRS.exe` — Native Windows `eframe`/`egui` (`glow` OpenGL) desktop dashboard with UAC elevation support, physical disk & partition discovery (GPT / MBR / Apple Partition Map), `.img` picker, encrypted APFS password modal, **detached persistent mount workers** (closing the GUI keeps mounted drives running normally and reattaches on reopen), **in-app GitHub Release auto-updater** (SHA-256 verified MSI upgrade + automatic relaunch), and live status log.
+  - `crossdisk.exe` — Command-line utility for probing, mounting, and inspecting disk images and physical partitions.
+- **Professional Windows Installer (`.msi`):** Built via WiX v5 with GNU GPL v3.0 license acceptance, customizable installation directory, install progress UI, shortcuts, system `PATH` registration, and auto-launch option.
 
 ## Filesystem Support Matrix
 
