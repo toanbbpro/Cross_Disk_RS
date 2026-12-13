@@ -12,7 +12,9 @@ use crossdisk_core::{
     OpenOptions, PartitionScheme, PartitionSlice, WindowsDiskDevice, list_physical_disks,
     parse_partitions, probe_detailed,
 };
-use crossdisk_winfsp::{init_winfsp, mount, open_filesystem};
+use crossdisk_winfsp::{
+    check_apfs_container_protection, init_winfsp, mount, open_filesystem,
+};
 
 #[derive(Parser)]
 #[command(name = "crossdisk", about = "Cross Disk RS — APFS / HFS+ / Ext2-4 CLI")]
@@ -49,6 +51,8 @@ enum Cmd {
         #[arg(long)]
         experimental_apfs_rw: bool,
         #[arg(long)]
+        allow_unjournaled_rw: bool,
+        #[arg(long)]
         password_stdin: bool,
     },
     /// List a directory inside an image/partition without mounting WinFsp.
@@ -82,6 +86,10 @@ enum Cmd {
         part: Option<u32>,
         src: PathBuf,
         dst: String,
+        #[arg(long)]
+        experimental_apfs_rw: bool,
+        #[arg(long)]
+        allow_unjournaled_rw: bool,
     },
 }
 
@@ -91,16 +99,34 @@ fn open_target_device(
     part: Option<u32>,
     writable: bool,
 ) -> crossdisk_core::Result<Arc<dyn BlockDevice>> {
+    let slice_bounds = if let (Some(d), Some(p_idx)) = (disk, part) {
+        let ro_probe = WindowsDiskDevice::open(&d.to_string(), false)?;
+        let parts = parse_partitions(&ro_probe)?;
+        let found = parts
+            .into_iter()
+            .find(|p| p.index == p_idx)
+            .ok_or(crossdisk_core::Error::NotFound)?;
+        Some((found.start, found.len))
+    } else {
+        None
+    };
+
     let base: Arc<dyn BlockDevice> = if let Some(img) = image {
         Arc::new(FileBlockDevice::open(img, writable)?)
     } else if let Some(d) = disk {
-        Arc::new(WindowsDiskDevice::open(&d.to_string(), writable)?)
+        let wd = WindowsDiskDevice::open_range(&d.to_string(), writable, slice_bounds)?;
+        if writable && wd.has_volatile_write_cache() {
+            eprintln!("Warning: disk {d} reports volatile write-caching enabled.");
+        }
+        Arc::new(wd)
     } else {
         return Err(crossdisk_core::Error::InvalidName);
     };
 
     let cached: Arc<dyn BlockDevice> = Arc::new(CachedDevice::new(base, 256));
-    if let Some(p_idx) = part {
+    if let Some((start, len)) = slice_bounds {
+        Ok(Arc::new(PartitionSlice::new(cached, start, len)?))
+    } else if let Some(p_idx) = part {
         let parts = parse_partitions(cached.as_ref())?;
         let found = parts
             .into_iter()
@@ -170,12 +196,18 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
                     if parts.is_empty() {
                         let p = probe_detailed(&dev);
                         if p.kind != FsKind::Unknown {
+                            let tm = if p.kind == FsKind::Apfs {
+                                check_apfs_container_protection(&dev)
+                            } else {
+                                None
+                            };
                             println!(
-                                "  Whole disk: {} | label={:?} | dirty={} | {}",
+                                "  Whole disk: {} | label={:?} | dirty={} | {}{}",
                                 p.kind.as_str(),
                                 p.label,
                                 p.dirty_journal,
-                                p.notes
+                                p.notes,
+                                tm.map(|r| format!(" [RO PROTECTED: {r}]")).unwrap_or_default()
                             );
                         }
                     } else {
@@ -189,8 +221,13 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
                                 PartitionSlice::new(Arc::new(WindowsDiskDevice::open(&d.path, false)?), part.start, part.len)
                             {
                                 let p = probe_detailed(&slice);
+                                let tm = if p.kind == FsKind::Apfs {
+                                    check_apfs_container_protection(&slice)
+                                } else {
+                                    None
+                                };
                                 println!(
-                                    "  Part {} [{} {} '{}'] {:.2} MiB -> {} | label={:?} | dirty={} | {}",
+                                    "  Part {} [{} {} '{}'] {:.2} MiB -> {} | label={:?} | dirty={} | {}{}",
                                     part.index,
                                     scheme,
                                     part.type_name,
@@ -199,7 +236,8 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
                                     p.kind.as_str(),
                                     p.label,
                                     p.dirty_journal,
-                                    p.notes
+                                    p.notes,
+                                    tm.map(|r| format!(" [RO PROTECTED: {r}]")).unwrap_or_default()
                                 );
                             }
                         }
@@ -216,28 +254,40 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
                     for p in parts {
                         let slice = PartitionSlice::new(dev.clone(), p.start, p.len)?;
                         let info = probe_detailed(&slice);
+                        let tm = if info.kind == FsKind::Apfs {
+                            check_apfs_container_protection(&slice)
+                        } else {
+                            None
+                        };
                         println!(
-                            "Part {}: {} ({}) -> {} | label={:?} | dirty={} | {}",
+                            "Part {}: {} ({}) -> {} | label={:?} | dirty={} | {}{}",
                             p.index,
                             p.type_name,
                             p.name,
                             info.kind.as_str(),
                             info.label,
                             info.dirty_journal,
-                            info.notes
+                            info.notes,
+                            tm.map(|r| format!(" [RO PROTECTED: {r}]")).unwrap_or_default()
                         );
                     }
                     return Ok(());
                 }
             }
             let info = probe_detailed(dev.as_ref());
+            let tm = if info.kind == FsKind::Apfs {
+                check_apfs_container_protection(dev.as_ref())
+            } else {
+                None
+            };
             println!(
-                "FS={} | label={:?} | dirty={} | encrypted={} | {}",
+                "FS={} | label={:?} | dirty={} | encrypted={} | {}{}",
                 info.kind.as_str(),
                 info.label,
                 info.dirty_journal,
                 info.encrypted,
-                info.notes
+                info.notes,
+                tm.map(|r| format!(" [RO PROTECTED: {r}]")).unwrap_or_default()
             );
             Ok(())
         }
@@ -248,6 +298,7 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
             drive,
             rw,
             experimental_apfs_rw,
+            allow_unjournaled_rw,
             password_stdin,
         } => {
             let password = read_password_stdin(password_stdin);
@@ -259,6 +310,7 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
                     writable: rw,
                     password,
                     experimental_apfs_rw,
+                    allow_unjournaled_rw,
                 },
             )?;
             let vol = fs.volume();
@@ -277,6 +329,13 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
             let running = Arc::new(AtomicBool::new(true));
             install_ctrl_c_flag(running.clone());
             while running.load(Ordering::Acquire) {
+                if handle.is_disconnected() {
+                    eprintln!(
+                        "Warning: Storage device for {} was unplugged! Auto-detaching mount...",
+                        handle.mount_point()
+                    );
+                    break;
+                }
                 thread::sleep(Duration::from_millis(200));
             }
             println!("Unmounting {}...", handle.mount_point());
@@ -331,6 +390,8 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
             part,
             src,
             dst,
+            experimental_apfs_rw,
+            allow_unjournaled_rw,
         } => {
             let data = fs::read(&src)?;
             let dev = open_target_device(image.as_ref(), disk, part, true)?;
@@ -339,6 +400,8 @@ fn run(cli: Cli) -> crossdisk_core::Result<()> {
                 None,
                 &OpenOptions {
                     writable: true,
+                    experimental_apfs_rw,
+                    allow_unjournaled_rw,
                     ..Default::default()
                 },
             )?;

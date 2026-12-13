@@ -54,7 +54,7 @@ impl TreeKind {
         }
     }
 
-    fn cmp(self, a: &[u8], b: &[u8]) -> Ordering {
+    pub(crate) fn cmp(self, a: &[u8], b: &[u8]) -> Ordering {
         match self {
             TreeKind::Omap => compare_omap_keys(a, b),
             TreeKind::ExtentRef => key_obj_id(a)
@@ -150,6 +150,10 @@ impl<'a> CowTxn<'a> {
         let p = self.sm.alloc_one()?;
         self.written_paddrs.insert(p);
         Ok(p)
+    }
+
+    pub fn is_txn_alloc(&self, paddr: u64) -> bool {
+        self.written_paddrs.contains(&paddr) || self.sm.is_txn_alloc(paddr)
     }
 
     /// Resolve `(id)` -> `(node, current_paddr, old_omap_xid)`.

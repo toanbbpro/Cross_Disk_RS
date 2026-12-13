@@ -855,7 +855,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "crossdisk-apfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aes",
  "aes-kw",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "crossdisk-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossdisk-core",
  "crossdisk-winfsp",
@@ -885,7 +885,7 @@ dependencies = [
 
 [[package]]
 name = "crossdisk-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "crossdisk-core",
@@ -895,7 +895,7 @@ dependencies = [
 
 [[package]]
 name = "crossdisk-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "lru",
  "thiserror 2.0.21",
@@ -904,7 +904,7 @@ dependencies = [
 
 [[package]]
 name = "crossdisk-ext4"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crc32c",
  "crossdisk-core",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "crossdisk-hfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossdisk-core",
  "crossdisk-testkit",
@@ -922,11 +922,11 @@ dependencies = [
 
 [[package]]
 name = "crossdisk-testkit"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "crossdisk-winfsp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossdisk-apfs",
  "crossdisk-core",

@@ -17,7 +17,7 @@ use crate::catalog::{
     build_extent_record, current_hfs_sec, file_to_attr, folder_to_attr, parse_catalog_record,
     serialize_file_record, serialize_folder_record, serialize_thread_record,
 };
-use crate::journal::{JournalInfoBlock, replay_jnlx};
+use crate::journal::{HfsCrashPoint, JIB_NEED_INIT, JnlxWriter, JournalInfoBlock, replay_jnlx};
 use crate::types::{
     FORK_TYPE_DATA, HFS_PLUS_SIGNATURE, HFSX_SIGNATURE, HfsExtent, HfsForkData, K_HFS_BINARY_COMPARE,
     K_HFS_CATALOG_FILE_ID, K_HFS_FIRST_USER_CATALOG_NODE_ID, K_HFS_ROOT_FOLDER_ID,
@@ -51,6 +51,27 @@ struct HfsState {
     /// Cache CNID -> (parent_id, name) to speed up repeated operations.
     thread_cache: HashMap<u32, (u32, String)>,
     dirty_vh: bool,
+    jnlx_writer: Option<JnlxWriter>,
+    tx_stage: Option<BTreeMap<u64, [u8; 512]>>,
+    volume_marked_dirty: bool,
+    crash_point: HfsCrashPoint,
+    poisoned: bool,
+}
+
+#[derive(Clone)]
+struct HfsSnapshot {
+    vh_raw: [u8; 512],
+    attributes: u32,
+    file_count: u32,
+    folder_count: u32,
+    next_catalog_id: u32,
+    alloc_fork: HfsForkData,
+    extents_fork: HfsForkData,
+    catalog_fork: HfsForkData,
+    allocator: HfsAllocator,
+    cat_hdr: BtHeader,
+    ext_hdr: BtHeader,
+    thread_cache: HashMap<u32, (u32, String)>,
 }
 
 pub struct HfsFs {
@@ -85,6 +106,7 @@ impl HfsFs {
         let dirty_journal = was_journaled && (attributes & K_HFS_VOLUME_UNMOUNTED_BIT) == 0;
         let mut ro_overlay = BTreeMap::new();
 
+        let mut jnlx_writer = None;
         if was_journaled && journal_info_block != 0 {
             let mut jib_buf = vec![0u8; 512];
             read_exact_at(
@@ -105,6 +127,12 @@ impl HfsFs {
                     read_exact_at(dev.as_ref(), 1024, &mut vh_raw)?;
                     attributes = be_u32(&vh_raw, 4);
                 }
+                if (jib.flags & JIB_NEED_INIT) == 0 {
+                    jnlx_writer = Some(JnlxWriter::open(dev.as_ref(), jib)?);
+                } else {
+                    read_only = true;
+                    notes.push("HFS+ journal uninitialized; mounted read-only".into());
+                }
             } else {
                 let _ = replay_jnlx(dev.as_ref(), &jib, Some(&mut ro_overlay));
                 // Refresh VH from overlay if journal modified block 2 (offset 1024 = sector 2)
@@ -112,6 +140,19 @@ impl HfsFs {
                     vh_raw.copy_from_slice(sec2);
                     attributes = be_u32(&vh_raw, 4);
                 }
+            }
+        }
+
+        if !read_only && !was_journaled {
+            if !opts.allow_unjournaled_rw {
+                read_only = true;
+                notes.push(
+                    "Unjournaled HFS+ mounted read-only for power-loss safety (enable allow_unjournaled_rw to write)".into(),
+                );
+            } else {
+                notes.push(
+                    "Warning: legacy unjournaled HFS+ RW enabled (synchronous ordered flush active)".into(),
+                );
             }
         }
 
@@ -166,6 +207,11 @@ impl HfsFs {
             },
             thread_cache: HashMap::new(),
             dirty_vh: false,
+            jnlx_writer,
+            tx_stage: None,
+            volume_marked_dirty: false,
+            crash_point: HfsCrashPoint::None,
+            poisoned: false,
         };
 
         // Read root folder name via root thread record (CNID 2, "")
@@ -175,14 +221,25 @@ impl HfsFs {
         }
 
         if !st.read_only {
-            st.attributes &= !(K_HFS_VOLUME_JOURNALED_BIT | K_HFS_VOLUME_UNMOUNTED_BIT);
-            st.dirty_vh = true;
-            st.flush_vh()?;
+            // Preserve K_HFS_VOLUME_JOURNALED_BIT and keep UNMOUNTED_BIT clean until first write.
+            if (st.attributes & K_HFS_VOLUME_UNMOUNTED_BIT) == 0 {
+                st.attributes |= K_HFS_VOLUME_UNMOUNTED_BIT;
+                if st.was_journaled {
+                    st.attributes |= K_HFS_VOLUME_JOURNALED_BIT;
+                    st.vh_raw[8..12].copy_from_slice(b"HFSJ");
+                }
+                st.write_clean_vh_direct()?;
+            }
         }
 
         Ok(Self {
             state: Mutex::new(st),
         })
+    }
+
+    #[doc(hidden)]
+    pub fn set_crash_point(&self, cp: HfsCrashPoint) {
+        self.state.lock().unwrap().crash_point = cp;
     }
 
     pub fn check_invariants(&self) -> Result<()> {
@@ -397,262 +454,262 @@ impl Filesystem for HfsFs {
 
     fn create(&self, parent: NodeId, name: &str, kind: NodeKind) -> Result<NodeId> {
         let mut st = self.state.lock().unwrap();
-        st.ensure_writable()?;
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', ':', '\0']) {
-            return Err(Error::InvalidName);
-        }
-        if kind == NodeKind::Symlink {
-            return Err(Error::Unsupported("creating HFS+ symlinks".into()));
-        }
-        let pid = parent as u32;
-        let (ppid, pname, p_pay) = st.find_by_cnid(pid)?;
-        let CatalogPayload::Folder(mut p_folder) = p_pay else {
-            return Err(Error::NotDir);
-        };
-        if st.lookup_raw(pid, name).is_ok() {
-            return Err(Error::Exists);
-        }
-
-        let cnid = st.next_catalog_id;
-        st.next_catalog_id += 1;
-        let now = current_hfs_sec();
-
-        if kind == NodeKind::Dir {
-            let folder = HfsFolder {
-                flags: 0,
-                valence: 0,
-                folder_id: cnid,
-                create_date: now,
-                modify_date: now,
-                attr_mod_date: now,
-                access_date: now,
-                backup_date: now,
-                file_mode: S_IFDIR_U16 | 0o755,
+        let snap = st.begin_meta_op()?;
+        let res = (|| -> Result<NodeId> {
+            if name.is_empty() || name == "." || name == ".." || name.contains(['/', ':', '\0']) {
+                return Err(Error::InvalidName);
+            }
+            if kind == NodeKind::Symlink {
+                return Err(Error::Unsupported("creating HFS+ symlinks".into()));
+            }
+            let pid = parent as u32;
+            let (ppid, pname, p_pay) = st.find_by_cnid(pid)?;
+            let CatalogPayload::Folder(mut p_folder) = p_pay else {
+                return Err(Error::NotDir);
             };
-            let rec = serialize_folder_record(pid, name, &folder);
-            let thread = serialize_thread_record(cnid, true, pid, name);
-            st.insert_cat_record(rec, false)?;
-            st.insert_cat_record(thread, true)?;
-            st.folder_count += 1;
-        } else {
-            let file = HfsFile {
-                flags: 0,
-                file_id: cnid,
-                create_date: now,
-                modify_date: now,
-                attr_mod_date: now,
-                access_date: now,
-                backup_date: now,
-                file_mode: S_IFREG_U16 | 0o644,
-                fd_type: 0,
-                fd_creator: 0,
-                inode_num_or_nlink: 0,
-                data_fork: HfsForkData {
-                    clump_size: st.block_size,
-                    ..Default::default()
-                },
-                resource_fork: HfsForkData::default(),
-            };
-            let rec = serialize_file_record(pid, name, &file);
-            let thread = serialize_thread_record(cnid, false, pid, name);
-            st.insert_cat_record(rec, false)?;
-            st.insert_cat_record(thread, true)?;
-            st.file_count += 1;
-        }
+            if st.lookup_raw(pid, name).is_ok() {
+                return Err(Error::Exists);
+            }
 
-        st.thread_cache.insert(cnid, (pid, name.to_string()));
-        p_folder.valence += 1;
-        p_folder.modify_date = now;
-        p_folder.attr_mod_date = now;
-        let p_rec = serialize_folder_record(ppid, &pname, &p_folder);
-        st.insert_cat_record(p_rec, true)?;
-        st.dirty_vh = true;
-        Ok(cnid as NodeId)
+            let cnid = st.next_catalog_id;
+            st.next_catalog_id += 1;
+            let now = current_hfs_sec();
+
+            if kind == NodeKind::Dir {
+                let folder = HfsFolder {
+                    flags: 0,
+                    valence: 0,
+                    folder_id: cnid,
+                    create_date: now,
+                    modify_date: now,
+                    attr_mod_date: now,
+                    access_date: now,
+                    backup_date: now,
+                    file_mode: S_IFDIR_U16 | 0o755,
+                };
+                let rec = serialize_folder_record(pid, name, &folder);
+                let thread = serialize_thread_record(cnid, true, pid, name);
+                st.insert_cat_record(rec, false)?;
+                st.insert_cat_record(thread, true)?;
+                st.folder_count += 1;
+            } else {
+                let file = HfsFile {
+                    flags: 0,
+                    file_id: cnid,
+                    create_date: now,
+                    modify_date: now,
+                    attr_mod_date: now,
+                    access_date: now,
+                    backup_date: now,
+                    file_mode: S_IFREG_U16 | 0o644,
+                    fd_type: 0,
+                    fd_creator: 0,
+                    inode_num_or_nlink: 0,
+                    data_fork: HfsForkData {
+                        clump_size: st.block_size,
+                        ..Default::default()
+                    },
+                    resource_fork: HfsForkData::default(),
+                };
+                let rec = serialize_file_record(pid, name, &file);
+                let thread = serialize_thread_record(cnid, false, pid, name);
+                st.insert_cat_record(rec, false)?;
+                st.insert_cat_record(thread, true)?;
+                st.file_count += 1;
+            }
+
+            st.thread_cache.insert(cnid, (pid, name.to_string()));
+            p_folder.valence += 1;
+            p_folder.modify_date = now;
+            p_folder.attr_mod_date = now;
+            let p_rec = serialize_folder_record(ppid, &pname, &p_folder);
+            st.insert_cat_record(p_rec, true)?;
+            st.dirty_vh = true;
+            st.commit_meta_op()?;
+            Ok(cnid as NodeId)
+        })();
+        if res.is_err() {
+            st.abort_meta_op(snap);
+        }
+        res
     }
 
     fn write(&self, id: NodeId, off: u64, data: &[u8]) -> Result<usize> {
         let mut st = self.state.lock().unwrap();
-        st.ensure_writable()?;
-        let cnid = id as u32;
-        let (pid, name, payload) = st.find_by_cnid(cnid)?;
-        let CatalogPayload::File(mut file) = payload else {
-            return Err(Error::IsDir);
-        };
-        if data.is_empty() {
-            return Ok(0);
-        }
+        let snap = st.begin_meta_op()?;
+        let res = (|| -> Result<usize> {
+            let cnid = id as u32;
+            let (pid, name, payload) = st.find_by_cnid(cnid)?;
+            let CatalogPayload::File(mut file) = payload else {
+                return Err(Error::IsDir);
+            };
+            if data.is_empty() {
+                st.tx_stage = None;
+                return Ok(0);
+            }
 
-        let end = off
-            .checked_add(data.len() as u64)
-            .ok_or(Error::NoSpace)?;
-        let bs = st.block_size as u64;
-        let need_blocks = end.div_ceil(bs) as u32;
-        if need_blocks > file.data_fork.total_blocks {
-            let add = need_blocks - file.data_fork.total_blocks;
-            st.grow_fork(cnid, FORK_TYPE_DATA, &mut file.data_fork, add)?;
-        }
+            let end = off
+                .checked_add(data.len() as u64)
+                .ok_or(Error::NoSpace)?;
+            let bs = st.block_size as u64;
+            let need_blocks = end.div_ceil(bs) as u32;
+            if need_blocks > file.data_fork.total_blocks {
+                let add = need_blocks - file.data_fork.total_blocks;
+                st.grow_fork(cnid, FORK_TYPE_DATA, &mut file.data_fork, add)?;
+            }
 
-        let exts = st.collect_fork_extents(cnid, FORK_TYPE_DATA, &file.data_fork)?;
-        let mut written = 0usize;
-        while written < data.len() {
-            let pos = off + written as u64;
-            let lblk = (pos / bs) as u32;
-            let in_blk = (pos % bs) as usize;
-            let pblk = map_logical_in_extents(&exts, lblk)
-                .ok_or_else(|| Error::Corrupt("missing allocated extent".into()))?;
-            let chunk = (data.len() - written).min(bs as usize - in_blk);
-            write_all_at(
-                st.dev.as_ref(),
-                pblk as u64 * bs + in_blk as u64,
-                &data[written..written + chunk],
-            )?;
-            written += chunk;
-        }
+            let exts = st.collect_fork_extents(cnid, FORK_TYPE_DATA, &file.data_fork)?;
+            let mut written = 0usize;
+            while written < data.len() {
+                let pos = off + written as u64;
+                let lblk = (pos / bs) as u32;
+                let in_blk = (pos % bs) as usize;
+                let pblk = map_logical_in_extents(&exts, lblk)
+                    .ok_or_else(|| Error::Corrupt("missing allocated extent".into()))?;
+                let chunk = (data.len() - written).min(bs as usize - in_blk);
+                write_all_at(
+                    st.dev.as_ref(),
+                    pblk as u64 * bs + in_blk as u64,
+                    &data[written..written + chunk],
+                )?;
+                written += chunk;
+            }
+            // Ordered mode: flush data blocks BEFORE journaling/committing metadata!
+            st.dev.flush()?;
 
-        if end > file.data_fork.logical_size {
-            file.data_fork.logical_size = end;
+            if end > file.data_fork.logical_size {
+                file.data_fork.logical_size = end;
+            }
+            let now = current_hfs_sec();
+            file.modify_date = now;
+            file.attr_mod_date = now;
+            let rec = serialize_file_record(pid, &name, &file);
+            st.insert_cat_record(rec, true)?;
+            st.dirty_vh = true;
+            st.commit_meta_op()?;
+            Ok(written)
+        })();
+        if res.is_err() {
+            st.abort_meta_op(snap);
         }
-        let now = current_hfs_sec();
-        file.modify_date = now;
-        file.attr_mod_date = now;
-        let rec = serialize_file_record(pid, &name, &file);
-        st.insert_cat_record(rec, true)?;
-        st.dirty_vh = true;
-        Ok(written)
+        res
     }
 
     fn set_len(&self, id: NodeId, len: u64) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.ensure_writable()?;
-        let cnid = id as u32;
-        let (pid, name, payload) = st.find_by_cnid(cnid)?;
-        let CatalogPayload::File(mut file) = payload else {
-            return Err(Error::IsDir);
-        };
-        let bs = st.block_size as u64;
-        let need_blocks = len.div_ceil(bs) as u32;
-        if need_blocks > file.data_fork.total_blocks {
-            let add = need_blocks - file.data_fork.total_blocks;
-            st.grow_fork(cnid, FORK_TYPE_DATA, &mut file.data_fork, add)?;
-            // Zero-fill newly extended region between old size and new size
-            let exts = st.collect_fork_extents(cnid, FORK_TYPE_DATA, &file.data_fork)?;
-            let old_blk = (file.data_fork.logical_size / bs) as u32;
-            let zero_blk = vec![0u8; bs as usize];
-            for lb in old_blk..need_blocks {
-                if let Some(pb) = map_logical_in_extents(&exts, lb) {
-                    if lb == old_blk && !file.data_fork.logical_size.is_multiple_of(bs) {
-                        let start_in = (file.data_fork.logical_size % bs) as usize;
-                        write_all_at(
-                            st.dev.as_ref(),
-                            pb as u64 * bs + start_in as u64,
-                            &zero_blk[start_in..],
-                        )?;
-                    } else if lb > old_blk || file.data_fork.logical_size.is_multiple_of(bs) {
-                        write_all_at(st.dev.as_ref(), pb as u64 * bs, &zero_blk)?;
+        let snap = st.begin_meta_op()?;
+        let res = (|| -> Result<()> {
+            let cnid = id as u32;
+            let (pid, name, payload) = st.find_by_cnid(cnid)?;
+            let CatalogPayload::File(mut file) = payload else {
+                return Err(Error::IsDir);
+            };
+            let bs = st.block_size as u64;
+            let need_blocks = len.div_ceil(bs) as u32;
+            if need_blocks > file.data_fork.total_blocks {
+                let add = need_blocks - file.data_fork.total_blocks;
+                st.grow_fork(cnid, FORK_TYPE_DATA, &mut file.data_fork, add)?;
+                let exts = st.collect_fork_extents(cnid, FORK_TYPE_DATA, &file.data_fork)?;
+                let old_blk = (file.data_fork.logical_size / bs) as u32;
+                let zero_blk = vec![0u8; bs as usize];
+                for lb in old_blk..need_blocks {
+                    if let Some(pb) = map_logical_in_extents(&exts, lb) {
+                        if lb == old_blk && !file.data_fork.logical_size.is_multiple_of(bs) {
+                            let start_in = (file.data_fork.logical_size % bs) as usize;
+                            write_all_at(
+                                st.dev.as_ref(),
+                                pb as u64 * bs + start_in as u64,
+                                &zero_blk[start_in..],
+                            )?;
+                        } else if lb > old_blk || file.data_fork.logical_size.is_multiple_of(bs) {
+                            write_all_at(st.dev.as_ref(), pb as u64 * bs, &zero_blk)?;
+                        }
                     }
                 }
+                st.dev.flush()?;
+            } else if need_blocks < file.data_fork.total_blocks {
+                st.shrink_fork(cnid, FORK_TYPE_DATA, &mut file.data_fork, need_blocks)?;
             }
-        } else if need_blocks < file.data_fork.total_blocks {
-            st.shrink_fork(cnid, FORK_TYPE_DATA, &mut file.data_fork, need_blocks)?;
-        }
 
-        file.data_fork.logical_size = len;
-        let now = current_hfs_sec();
-        file.modify_date = now;
-        file.attr_mod_date = now;
-        let rec = serialize_file_record(pid, &name, &file);
-        st.insert_cat_record(rec, true)?;
-        st.dirty_vh = true;
-        Ok(())
+            file.data_fork.logical_size = len;
+            let now = current_hfs_sec();
+            file.modify_date = now;
+            file.attr_mod_date = now;
+            let rec = serialize_file_record(pid, &name, &file);
+            st.insert_cat_record(rec, true)?;
+            st.dirty_vh = true;
+            st.commit_meta_op()
+        })();
+        if res.is_err() {
+            st.abort_meta_op(snap);
+        }
+        res
     }
 
     fn set_times(&self, id: NodeId, t: SetTimes) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.ensure_writable()?;
-        let (pid, name, payload) = st.find_by_cnid(id as u32)?;
-        let rec = match payload {
-            CatalogPayload::Folder(mut f) => {
-                if let Some(a) = t.atime_ns {
-                    f.access_date = unix_ns_to_hfs_sec(a);
+        let snap = st.begin_meta_op()?;
+        let res = (|| -> Result<()> {
+            let (pid, name, payload) = st.find_by_cnid(id as u32)?;
+            let rec = match payload {
+                CatalogPayload::Folder(mut f) => {
+                    if let Some(a) = t.atime_ns {
+                        f.access_date = unix_ns_to_hfs_sec(a);
+                    }
+                    if let Some(m) = t.mtime_ns {
+                        f.modify_date = unix_ns_to_hfs_sec(m);
+                    }
+                    if let Some(c) = t.ctime_ns {
+                        f.attr_mod_date = unix_ns_to_hfs_sec(c);
+                    }
+                    if let Some(b) = t.btime_ns {
+                        f.create_date = unix_ns_to_hfs_sec(b);
+                    }
+                    serialize_folder_record(pid, &name, &f)
                 }
-                if let Some(m) = t.mtime_ns {
-                    f.modify_date = unix_ns_to_hfs_sec(m);
+                CatalogPayload::File(mut f) => {
+                    if let Some(a) = t.atime_ns {
+                        f.access_date = unix_ns_to_hfs_sec(a);
+                    }
+                    if let Some(m) = t.mtime_ns {
+                        f.modify_date = unix_ns_to_hfs_sec(m);
+                    }
+                    if let Some(c) = t.ctime_ns {
+                        f.attr_mod_date = unix_ns_to_hfs_sec(c);
+                    }
+                    if let Some(b) = t.btime_ns {
+                        f.create_date = unix_ns_to_hfs_sec(b);
+                    }
+                    serialize_file_record(pid, &name, &f)
                 }
-                if let Some(c) = t.ctime_ns {
-                    f.attr_mod_date = unix_ns_to_hfs_sec(c);
-                }
-                if let Some(b) = t.btime_ns {
-                    f.create_date = unix_ns_to_hfs_sec(b);
-                }
-                serialize_folder_record(pid, &name, &f)
-            }
-            CatalogPayload::File(mut f) => {
-                if let Some(a) = t.atime_ns {
-                    f.access_date = unix_ns_to_hfs_sec(a);
-                }
-                if let Some(m) = t.mtime_ns {
-                    f.modify_date = unix_ns_to_hfs_sec(m);
-                }
-                if let Some(c) = t.ctime_ns {
-                    f.attr_mod_date = unix_ns_to_hfs_sec(c);
-                }
-                if let Some(b) = t.btime_ns {
-                    f.create_date = unix_ns_to_hfs_sec(b);
-                }
-                serialize_file_record(pid, &name, &f)
-            }
-            CatalogPayload::Thread { .. } => return Err(Error::NotFound),
-        };
-        st.insert_cat_record(rec, true)?;
-        Ok(())
+                CatalogPayload::Thread { .. } => return Err(Error::NotFound),
+            };
+            st.insert_cat_record(rec, true)?;
+            st.commit_meta_op()
+        })();
+        if res.is_err() {
+            st.abort_meta_op(snap);
+        }
+        res
     }
 
     fn remove(&self, parent: NodeId, name: &str) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.ensure_writable()?;
-        let pid = parent as u32;
-        let (ppid, pname, p_pay) = st.find_by_cnid(pid)?;
-        let CatalogPayload::Folder(mut p_folder) = p_pay else {
-            return Err(Error::NotDir);
-        };
-        let (_, exact_name, payload) = st.lookup_raw(pid, name)?;
-        match payload {
-            CatalogPayload::Folder(f) => {
-                if f.valence > 0 {
-                    return Err(Error::NotEmpty);
-                }
-                let children = st.scan_folder_children(f.folder_id)?;
-                if children
-                    .iter()
-                    .filter_map(|r| parse_catalog_record(r).ok())
-                    .any(|(_, cname, _)| !cname.is_empty())
-                {
-                    return Err(Error::NotEmpty);
-                }
-                st.delete_cat_key(&build_catalog_key(pid, &exact_name))?;
-                st.delete_cat_key(&build_catalog_key(f.folder_id, ""))?;
-                st.thread_cache.remove(&f.folder_id);
-                st.folder_count = st.folder_count.saturating_sub(1);
-            }
-            CatalogPayload::File(mut f) => {
-                if f.data_fork.total_blocks > 0 {
-                    st.shrink_fork(f.file_id, FORK_TYPE_DATA, &mut f.data_fork, 0)?;
-                }
-                st.delete_cat_key(&build_catalog_key(pid, &exact_name))?;
-                st.delete_cat_key(&build_catalog_key(f.file_id, ""))?;
-                st.thread_cache.remove(&f.file_id);
-                st.file_count = st.file_count.saturating_sub(1);
-            }
-            CatalogPayload::Thread { .. } => return Err(Error::NotFound),
+        let snap = st.begin_meta_op()?;
+        let res = (|| -> Result<()> {
+            let pid = parent as u32;
+            let (ppid, pname, p_pay) = st.find_by_cnid(pid)?;
+            let CatalogPayload::Folder(mut p_folder) = p_pay else {
+                return Err(Error::NotDir);
+            };
+            let (_, exact_name, payload) = st.lookup_raw(pid, name)?;
+            st.remove_resolved_in_op(pid, ppid, &pname, &mut p_folder, &exact_name, payload)?;
+            st.commit_meta_op()
+        })();
+        if res.is_err() {
+            st.abort_meta_op(snap);
         }
-
-        let now = current_hfs_sec();
-        p_folder.valence = p_folder.valence.saturating_sub(1);
-        p_folder.modify_date = now;
-        p_folder.attr_mod_date = now;
-        st.insert_cat_record(serialize_folder_record(ppid, &pname, &p_folder), true)?;
-        st.dirty_vh = true;
-        Ok(())
+        res
     }
 
     fn rename(
@@ -664,114 +721,152 @@ impl Filesystem for HfsFs {
         replace: bool,
     ) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        st.ensure_writable()?;
-        if dst_name.is_empty() || dst_name == "." || dst_name == ".." || dst_name.contains(['/', ':', '\0']) {
-            return Err(Error::InvalidName);
-        }
-        let spid = src_parent as u32;
-        let dpid = dst_parent as u32;
+        let snap = st.begin_meta_op()?;
+        let res = (|| -> Result<()> {
+            if dst_name.is_empty()
+                || dst_name == "."
+                || dst_name == ".."
+                || dst_name.contains(['/', ':', '\0'])
+            {
+                return Err(Error::InvalidName);
+            }
+            let spid = src_parent as u32;
+            let dpid = dst_parent as u32;
 
-        let (_, exact_src_name, src_payload) = st.lookup_raw(spid, src_name)?;
-        let src_cnid = match &src_payload {
-            CatalogPayload::Folder(f) => f.folder_id,
-            CatalogPayload::File(f) => f.file_id,
-            CatalogPayload::Thread { .. } => return Err(Error::NotFound),
-        };
-        let src_is_dir = matches!(src_payload, CatalogPayload::Folder(_));
-
-        if let Ok((_, exact_dst_name, dst_payload)) = st.lookup_raw(dpid, dst_name) {
-            let dst_cnid = match &dst_payload {
+            let (_, exact_src_name, src_payload) = st.lookup_raw(spid, src_name)?;
+            let src_cnid = match &src_payload {
                 CatalogPayload::Folder(f) => f.folder_id,
                 CatalogPayload::File(f) => f.file_id,
                 CatalogPayload::Thread { .. } => return Err(Error::NotFound),
             };
-            if dst_cnid == src_cnid {
-                // Case-only rename on HFS+ case-insensitive: update record key + thread
-                if exact_src_name == dst_name {
-                    return Ok(());
-                }
-            } else {
-                if !replace {
-                    return Err(Error::Exists);
-                }
-                let dst_is_dir = matches!(dst_payload, CatalogPayload::Folder(_));
-                if src_is_dir != dst_is_dir {
-                    return Err(if dst_is_dir { Error::IsDir } else { Error::NotDir });
-                }
-                drop(st);
-                self.remove(dst_parent, &exact_dst_name)?;
-                st = self.state.lock().unwrap();
-            }
-        }
+            let src_is_dir = matches!(src_payload, CatalogPayload::Folder(_));
 
-        // Remove old catalog entry & insert under (dpid, dst_name) + update thread record.
-        st.delete_cat_key(&build_catalog_key(spid, &exact_src_name))?;
-        let now = current_hfs_sec();
-        let new_rec = match src_payload {
-            CatalogPayload::Folder(mut f) => {
-                f.attr_mod_date = now;
-                serialize_folder_record(dpid, dst_name, &f)
+            if let Ok((_, exact_dst_name, dst_payload)) = st.lookup_raw(dpid, dst_name) {
+                let dst_cnid = match &dst_payload {
+                    CatalogPayload::Folder(f) => f.folder_id,
+                    CatalogPayload::File(f) => f.file_id,
+                    CatalogPayload::Thread { .. } => return Err(Error::NotFound),
+                };
+                if dst_cnid == src_cnid {
+                    if exact_src_name == dst_name {
+                        st.tx_stage = None;
+                        return Ok(());
+                    }
+                } else {
+                    if !replace {
+                        return Err(Error::Exists);
+                    }
+                    let dst_is_dir = matches!(dst_payload, CatalogPayload::Folder(_));
+                    if src_is_dir != dst_is_dir {
+                        return Err(if dst_is_dir { Error::IsDir } else { Error::NotDir });
+                    }
+                    let (dppid, dpname, dp_pay) = st.find_by_cnid(dpid)?;
+                    let CatalogPayload::Folder(mut dp_folder) = dp_pay else {
+                        return Err(Error::NotDir);
+                    };
+                    st.remove_resolved_in_op(
+                        dpid,
+                        dppid,
+                        &dpname,
+                        &mut dp_folder,
+                        &exact_dst_name,
+                        dst_payload,
+                    )?;
+                }
             }
-            CatalogPayload::File(mut f) => {
-                f.attr_mod_date = now;
-                serialize_file_record(dpid, dst_name, &f)
-            }
-            CatalogPayload::Thread { .. } => unreachable!(),
-        };
-        st.insert_cat_record(new_rec, true)?;
-        st.insert_cat_record(
-            serialize_thread_record(src_cnid, src_is_dir, dpid, dst_name),
-            true,
-        )?;
-        st.thread_cache.insert(src_cnid, (dpid, dst_name.to_string()));
 
-        if spid != dpid {
-            let (sp_ppid, sp_pname, sp_pay) = st.find_by_cnid(spid)?;
-            if let CatalogPayload::Folder(mut sf) = sp_pay {
-                sf.valence = sf.valence.saturating_sub(1);
-                sf.modify_date = now;
-                st.insert_cat_record(serialize_folder_record(sp_ppid, &sp_pname, &sf), true)?;
+            st.delete_cat_key(&build_catalog_key(spid, &exact_src_name))?;
+            let now = current_hfs_sec();
+            let new_rec = match src_payload {
+                CatalogPayload::Folder(mut f) => {
+                    f.attr_mod_date = now;
+                    serialize_folder_record(dpid, dst_name, &f)
+                }
+                CatalogPayload::File(mut f) => {
+                    f.attr_mod_date = now;
+                    serialize_file_record(dpid, dst_name, &f)
+                }
+                CatalogPayload::Thread { .. } => unreachable!(),
+            };
+            st.insert_cat_record(new_rec, true)?;
+            st.insert_cat_record(
+                serialize_thread_record(src_cnid, src_is_dir, dpid, dst_name),
+                true,
+            )?;
+            st.thread_cache.insert(src_cnid, (dpid, dst_name.to_string()));
+
+            if spid != dpid {
+                let (sp_ppid, sp_pname, sp_pay) = st.find_by_cnid(spid)?;
+                if let CatalogPayload::Folder(mut sf) = sp_pay {
+                    sf.valence = sf.valence.saturating_sub(1);
+                    sf.modify_date = now;
+                    st.insert_cat_record(serialize_folder_record(sp_ppid, &sp_pname, &sf), true)?;
+                }
+                let (dp_ppid, dp_pname, dp_pay) = st.find_by_cnid(dpid)?;
+                if let CatalogPayload::Folder(mut df) = dp_pay {
+                    df.valence += 1;
+                    df.modify_date = now;
+                    st.insert_cat_record(serialize_folder_record(dp_ppid, &dp_pname, &df), true)?;
+                }
             }
-            let (dp_ppid, dp_pname, dp_pay) = st.find_by_cnid(dpid)?;
-            if let CatalogPayload::Folder(mut df) = dp_pay {
-                df.valence += 1;
-                df.modify_date = now;
-                st.insert_cat_record(serialize_folder_record(dp_ppid, &dp_pname, &df), true)?;
-            }
+            st.dirty_vh = true;
+            st.commit_meta_op()
+        })();
+        if res.is_err() {
+            st.abort_meta_op(snap);
         }
-        st.dirty_vh = true;
-        Ok(())
+        res
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.state.lock().unwrap().dev.is_disconnected()
+    }
+
+    fn check_online(&self) -> Result<()> {
+        self.state.lock().unwrap().dev.check_online()
     }
 
     fn flush(&self) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        if st.read_only {
+        if st.poisoned || st.read_only {
             return Ok(());
         }
-        st.flush_bitmap_and_vh()?;
-        st.dev.flush()
+        if st.dirty_vh || st.allocator.dirty {
+            let snap = st.snapshot_state();
+            st.tx_stage = Some(BTreeMap::new());
+            if let Err(e) = st.commit_meta_op() {
+                st.abort_meta_op(snap);
+                return Err(e);
+            }
+        }
+        if st.volume_marked_dirty
+            && st.jnlx_writer.as_ref().is_none_or(|jw| jw.is_clean())
+        {
+            st.attributes |= K_HFS_VOLUME_UNMOUNTED_BIT;
+            if st.was_journaled {
+                st.attributes |= K_HFS_VOLUME_JOURNALED_BIT;
+                st.vh_raw[8..12].copy_from_slice(b"HFSJ");
+            } else {
+                st.vh_raw[8..12].copy_from_slice(b"10.0");
+            }
+            st.write_clean_vh_direct()?;
+            st.volume_marked_dirty = false;
+        }
+        Ok(())
     }
 
     fn unmount(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        if st.read_only {
-            return Ok(());
-        }
-        st.attributes |= K_HFS_VOLUME_UNMOUNTED_BIT;
-        if st.was_journaled {
-            st.attributes |= K_HFS_VOLUME_JOURNALED_BIT;
-            st.vh_raw[8..12].copy_from_slice(b"HFSJ");
-        } else {
-            st.vh_raw[8..12].copy_from_slice(b"10.0");
-        }
-        st.dirty_vh = true;
-        st.flush_bitmap_and_vh()?;
-        st.dev.flush()
+        self.flush()
     }
 }
 
 impl HfsState {
     fn ensure_writable(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Io(std::io::Error::other(
+                "HFS+ filesystem poisoned after simulated crash",
+            )));
+        }
         if self.read_only {
             Err(Error::ReadOnly)
         } else {
@@ -779,24 +874,239 @@ impl HfsState {
         }
     }
 
+    fn snapshot_state(&self) -> HfsSnapshot {
+        HfsSnapshot {
+            vh_raw: self.vh_raw,
+            attributes: self.attributes,
+            file_count: self.file_count,
+            folder_count: self.folder_count,
+            next_catalog_id: self.next_catalog_id,
+            alloc_fork: self.alloc_fork.clone(),
+            extents_fork: self.extents_fork.clone(),
+            catalog_fork: self.catalog_fork.clone(),
+            allocator: self.allocator.clone(),
+            cat_hdr: self.cat_hdr.clone(),
+            ext_hdr: self.ext_hdr.clone(),
+            thread_cache: self.thread_cache.clone(),
+        }
+    }
+
+    fn begin_meta_op(&mut self) -> Result<HfsSnapshot> {
+        self.ensure_writable()?;
+        if !self.volume_marked_dirty {
+            self.attributes &= !K_HFS_VOLUME_UNMOUNTED_BIT;
+            if self.was_journaled {
+                self.attributes |= K_HFS_VOLUME_JOURNALED_BIT;
+                self.vh_raw[8..12].copy_from_slice(b"HFSJ");
+            }
+            self.write_clean_vh_direct()?;
+            self.volume_marked_dirty = true;
+        }
+        let snap = self.snapshot_state();
+        self.tx_stage = Some(BTreeMap::new());
+        Ok(snap)
+    }
+
+    fn abort_meta_op(&mut self, snap: HfsSnapshot) {
+        self.tx_stage = None;
+        self.vh_raw = snap.vh_raw;
+        self.attributes = snap.attributes;
+        self.file_count = snap.file_count;
+        self.folder_count = snap.folder_count;
+        self.next_catalog_id = snap.next_catalog_id;
+        self.alloc_fork = snap.alloc_fork;
+        self.extents_fork = snap.extents_fork;
+        self.catalog_fork = snap.catalog_fork;
+        self.allocator = snap.allocator;
+        self.cat_hdr = snap.cat_hdr;
+        self.ext_hdr = snap.ext_hdr;
+        self.thread_cache = snap.thread_cache;
+        self.dirty_vh = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_resolved_in_op(
+        &mut self,
+        pid: u32,
+        ppid: u32,
+        pname: &str,
+        p_folder: &mut HfsFolder,
+        exact_name: &str,
+        payload: CatalogPayload,
+    ) -> Result<()> {
+        match payload {
+            CatalogPayload::Folder(f) => {
+                if f.valence > 0 {
+                    return Err(Error::NotEmpty);
+                }
+                let children = self.scan_folder_children(f.folder_id)?;
+                if children
+                    .iter()
+                    .filter_map(|r| parse_catalog_record(r).ok())
+                    .any(|(_, cname, _)| !cname.is_empty())
+                {
+                    return Err(Error::NotEmpty);
+                }
+                self.delete_cat_key(&build_catalog_key(pid, exact_name))?;
+                self.delete_cat_key(&build_catalog_key(f.folder_id, ""))?;
+                self.thread_cache.remove(&f.folder_id);
+                self.folder_count = self.folder_count.saturating_sub(1);
+            }
+            CatalogPayload::File(mut f) => {
+                if f.data_fork.total_blocks > 0 {
+                    self.shrink_fork(f.file_id, FORK_TYPE_DATA, &mut f.data_fork, 0)?;
+                }
+                self.delete_cat_key(&build_catalog_key(pid, exact_name))?;
+                self.delete_cat_key(&build_catalog_key(f.file_id, ""))?;
+                self.thread_cache.remove(&f.file_id);
+                self.file_count = self.file_count.saturating_sub(1);
+            }
+            CatalogPayload::Thread { .. } => return Err(Error::NotFound),
+        }
+        let now = current_hfs_sec();
+        p_folder.valence = p_folder.valence.saturating_sub(1);
+        p_folder.modify_date = now;
+        p_folder.attr_mod_date = now;
+        self.insert_cat_record(serialize_folder_record(ppid, pname, p_folder), true)?;
+        self.dirty_vh = true;
+        Ok(())
+    }
+
     fn read_raw_at(&self, offset: u64, dst: &mut [u8]) -> Result<()> {
-        if self.ro_overlay.is_empty() {
-            return read_exact_at(self.dev.as_ref(), offset, dst);
+        read_with_layers(
+            self.dev.as_ref(),
+            self.tx_stage.as_ref(),
+            &self.ro_overlay,
+            offset,
+            dst,
+        )
+    }
+
+    fn stage_write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        if self.tx_stage.is_none() {
+            return write_all_at(self.dev.as_ref(), offset, data);
         }
         let mut done = 0usize;
-        while done < dst.len() {
+        while done < data.len() {
             let pos = offset + done as u64;
             let sec = pos / 512;
             let in_sec = (pos % 512) as usize;
-            let n = (dst.len() - done).min(512 - in_sec);
-            if let Some(ov) = self.ro_overlay.get(&sec) {
-                dst[done..done + n].copy_from_slice(&ov[in_sec..in_sec + n]);
+            let n = (data.len() - done).min(512 - in_sec);
+            let mut sec_buf = if let Some(existing) = self.tx_stage.as_ref().and_then(|m| m.get(&sec))
+            {
+                *existing
             } else {
-                read_exact_at(self.dev.as_ref(), pos, &mut dst[done..done + n])?;
+                let mut b = [0u8; 512];
+                if in_sec != 0 || n < 512 {
+                    read_exact_at(self.dev.as_ref(), sec * 512, &mut b)?;
+                }
+                b
+            };
+            sec_buf[in_sec..in_sec + n].copy_from_slice(&data[done..done + n]);
+            if let Some(ref mut map) = self.tx_stage {
+                map.insert(sec, sec_buf);
             }
             done += n;
         }
         Ok(())
+    }
+
+    fn stage_dirty_bitmap_sectors(&mut self) -> Result<()> {
+        if !self.allocator.dirty {
+            return Ok(());
+        }
+        let sectors: Vec<usize> = self.allocator.dirty_sectors.iter().copied().collect();
+        let bs = self.block_size as usize;
+        let secs_per_blk = bs / 512;
+        for sec_in_bmap in sectors {
+            let byte_off = sec_in_bmap * 512;
+            if byte_off >= self.allocator.bitmap.len() {
+                continue;
+            }
+            let lblk = byte_off / bs;
+            let sec_in_blk = (byte_off % bs) / 512;
+            let exts = &self.alloc_fork.extents;
+            if let Some(pblk) = map_logical_in_extents(exts, lblk as u32) {
+                let disk_sec = pblk as u64 * secs_per_blk as u64 + sec_in_blk as u64;
+                let end = (byte_off + 512).min(self.allocator.bitmap.len());
+                let mut buf = [0u8; 512];
+                let copy_len = end - byte_off;
+                buf[..copy_len].copy_from_slice(&self.allocator.bitmap[byte_off..end]);
+                self.stage_write_bytes(disk_sec * 512, &buf)?;
+            }
+        }
+        self.allocator.dirty_sectors.clear();
+        self.allocator.dirty = false;
+        self.dirty_vh = true;
+        Ok(())
+    }
+
+    fn sync_vh_bytes(&mut self) {
+        let now = current_hfs_sec();
+        put_be_u32(&mut self.vh_raw, 4, self.attributes);
+        put_be_u32(&mut self.vh_raw, 20, now);
+        put_be_u32(&mut self.vh_raw, 32, self.file_count);
+        put_be_u32(&mut self.vh_raw, 36, self.folder_count);
+        put_be_u32(&mut self.vh_raw, 48, self.allocator.free_blocks);
+        put_be_u32(&mut self.vh_raw, 52, self.allocator.next_alloc);
+        put_be_u32(&mut self.vh_raw, 64, self.next_catalog_id);
+        self.extents_fork.write_to(&mut self.vh_raw[192..272]);
+        self.catalog_fork.write_to(&mut self.vh_raw[272..352]);
+    }
+
+    fn write_clean_vh_direct(&mut self) -> Result<()> {
+        self.sync_vh_bytes();
+        write_all_at(self.dev.as_ref(), 1024, &self.vh_raw)?;
+        let alt_off = self.dev.len().saturating_sub(1024);
+        if alt_off > 1024 {
+            write_all_at(self.dev.as_ref(), alt_off, &self.vh_raw)?;
+        }
+        self.dev.flush()
+    }
+
+    fn commit_meta_op(&mut self) -> Result<()> {
+        self.stage_dirty_bitmap_sectors()?;
+        if self.dirty_vh {
+            self.sync_vh_bytes();
+            let vh = self.vh_raw;
+            self.stage_write_bytes(1024, &vh)?;
+            let alt_off = self.dev.len().saturating_sub(1024);
+            if alt_off > 1024 {
+                self.stage_write_bytes(alt_off, &vh)?;
+            }
+            self.dirty_vh = false;
+        }
+        let staged = self.tx_stage.take().unwrap_or_default();
+        if staged.is_empty() {
+            return Ok(());
+        }
+        if let Some(ref mut jw) = self.jnlx_writer {
+            if let Err(e) = jw.commit_transaction(self.dev.as_ref(), &staged, self.crash_point) {
+                if self.crash_point == HfsCrashPoint::AfterJournalCommitBeforeInPlace {
+                    self.poisoned = true;
+                }
+                return Err(e);
+            }
+            return Ok(());
+        }
+
+        // Unjournaled HFS+ with allow_unjournaled_rw: ordered flush (B-tree/bitmap -> flush -> VH -> flush).
+        let alt_sec = self.dev.len().saturating_sub(1024) / 512;
+        for (&sec, buf) in &staged {
+            if sec != 2 && sec != alt_sec {
+                write_all_at(self.dev.as_ref(), sec * 512, buf)?;
+            }
+        }
+        self.dev.flush()?;
+        if let Some(vh) = staged.get(&2) {
+            write_all_at(self.dev.as_ref(), 1024, vh)?;
+        }
+        if alt_sec > 2
+            && let Some(vh) = staged.get(&alt_sec)
+        {
+            write_all_at(self.dev.as_ref(), alt_sec * 512, vh)?;
+        }
+        self.dev.flush()
     }
 
     fn lookup_raw(&self, parent_id: u32, name: &str) -> Result<(u32, String, CatalogPayload)> {
@@ -1032,38 +1342,6 @@ impl HfsState {
         res.map(|_| ())
     }
 
-    fn flush_bitmap_and_vh(&mut self) -> Result<()> {
-        if self.allocator.dirty {
-            let bmap = self.allocator.bitmap.clone();
-            write_fork_raw(self.dev.as_ref(), self.block_size, &self.alloc_fork, &bmap)?;
-            self.allocator.dirty = false;
-            self.dirty_vh = true;
-        }
-        if self.dirty_vh {
-            self.flush_vh()?;
-            self.dirty_vh = false;
-        }
-        Ok(())
-    }
-
-    fn flush_vh(&mut self) -> Result<()> {
-        let now = current_hfs_sec();
-        put_be_u32(&mut self.vh_raw, 4, self.attributes);
-        put_be_u32(&mut self.vh_raw, 20, now);
-        put_be_u32(&mut self.vh_raw, 32, self.file_count);
-        put_be_u32(&mut self.vh_raw, 36, self.folder_count);
-        put_be_u32(&mut self.vh_raw, 48, self.allocator.free_blocks);
-        put_be_u32(&mut self.vh_raw, 52, self.allocator.next_alloc);
-        put_be_u32(&mut self.vh_raw, 64, self.next_catalog_id);
-        self.extents_fork.write_to(&mut self.vh_raw[192..272]);
-        self.catalog_fork.write_to(&mut self.vh_raw[272..352]);
-        write_all_at(self.dev.as_ref(), 1024, &self.vh_raw)?;
-        let alt_off = self.dev.len().saturating_sub(1024);
-        if alt_off > 1024 {
-            write_all_at(self.dev.as_ref(), alt_off, &self.vh_raw)?;
-        }
-        Ok(())
-    }
 }
 
 struct CatRoStore<'a>(&'a HfsState);
@@ -1071,6 +1349,7 @@ impl BtStorage for CatRoStore<'_> {
     fn read_node(&self, node_idx: u32) -> Result<Vec<u8>> {
         read_btree_node(
             self.0.dev.as_ref(),
+            self.0.tx_stage.as_ref(),
             &self.0.ro_overlay,
             self.0.block_size,
             &self.0.catalog_fork,
@@ -1097,6 +1376,7 @@ impl BtStorage for CatRwStore<'_> {
         )?;
         read_btree_node(
             self.0.dev.as_ref(),
+            self.0.tx_stage.as_ref(),
             &self.0.ro_overlay,
             self.0.block_size,
             &self.0.catalog_fork,
@@ -1111,7 +1391,7 @@ impl BtStorage for CatRwStore<'_> {
             FORK_TYPE_DATA,
             &self.0.catalog_fork,
         )?;
-        write_btree_node(self.0.dev.as_ref(), self.0.block_size, &exts, node_idx, data)
+        write_btree_node(self.0, &exts, node_idx, data)
     }
     fn grow_tree(&mut self, cur_nodes: u32, node_size: u16) -> Result<u32> {
         let add_nodes = 16u32;
@@ -1131,6 +1411,7 @@ impl BtStorage for ExtRoStore<'_> {
     fn read_node(&self, node_idx: u32) -> Result<Vec<u8>> {
         read_btree_node(
             self.0.dev.as_ref(),
+            self.0.tx_stage.as_ref(),
             &self.0.ro_overlay,
             self.0.block_size,
             &self.0.extents_fork,
@@ -1152,6 +1433,7 @@ impl BtStorage for ExtRwStore<'_> {
     fn read_node(&self, node_idx: u32) -> Result<Vec<u8>> {
         read_btree_node(
             self.0.dev.as_ref(),
+            self.0.tx_stage.as_ref(),
             &self.0.ro_overlay,
             self.0.block_size,
             &self.0.extents_fork,
@@ -1161,13 +1443,8 @@ impl BtStorage for ExtRwStore<'_> {
         )
     }
     fn write_node(&mut self, node_idx: u32, data: &[u8]) -> Result<()> {
-        write_btree_node(
-            self.0.dev.as_ref(),
-            self.0.block_size,
-            &self.0.extents_fork.extents,
-            node_idx,
-            data,
-        )
+        let exts = self.0.extents_fork.extents;
+        write_btree_node(self.0, &exts, node_idx, data)
     }
     fn grow_tree(&mut self, cur_nodes: u32, node_size: u16) -> Result<u32> {
         let add_nodes = 8u32;
@@ -1202,13 +1479,14 @@ fn map_logical_in_extents(exts: &[HfsExtent], logical_blk: u32) -> Option<u32> {
     None
 }
 
-fn read_with_overlay(
+fn read_with_layers(
     dev: &dyn BlockDevice,
+    tx_stage: Option<&BTreeMap<u64, [u8; 512]>>,
     overlay: &BTreeMap<u64, Vec<u8>>,
     offset: u64,
     dst: &mut [u8],
 ) -> Result<()> {
-    if overlay.is_empty() {
+    if tx_stage.is_none_or(|m| m.is_empty()) && overlay.is_empty() {
         return read_exact_at(dev, offset, dst);
     }
     let mut done = 0usize;
@@ -1217,7 +1495,9 @@ fn read_with_overlay(
         let sec = pos / 512;
         let in_sec = (pos % 512) as usize;
         let n = (dst.len() - done).min(512 - in_sec);
-        if let Some(ov) = overlay.get(&sec) {
+        if let Some(st_sec) = tx_stage.and_then(|m| m.get(&sec)) {
+            dst[done..done + n].copy_from_slice(&st_sec[in_sec..in_sec + n]);
+        } else if let Some(ov) = overlay.get(&sec) {
             dst[done..done + n].copy_from_slice(&ov[in_sec..in_sec + n]);
         } else {
             read_exact_at(dev, pos, &mut dst[done..done + n])?;
@@ -1225,6 +1505,15 @@ fn read_with_overlay(
         done += n;
     }
     Ok(())
+}
+
+fn read_with_overlay(
+    dev: &dyn BlockDevice,
+    overlay: &BTreeMap<u64, Vec<u8>>,
+    offset: u64,
+    dst: &mut [u8],
+) -> Result<()> {
+    read_with_layers(dev, None, overlay, offset, dst)
 }
 
 fn read_fork_raw(
@@ -1250,29 +1539,6 @@ fn read_fork_raw(
         done += len;
     }
     Ok(out)
-}
-
-fn write_fork_raw(
-    dev: &dyn BlockDevice,
-    block_size: u32,
-    fork: &HfsForkData,
-    data: &[u8],
-) -> Result<()> {
-    let mut done = 0usize;
-    let bs = block_size as usize;
-    for ext in &fork.extents {
-        if ext.block_count == 0 || done >= data.len() {
-            break;
-        }
-        let len = (ext.block_count as usize * bs).min(data.len() - done);
-        write_all_at(
-            dev,
-            ext.start_block as u64 * block_size as u64,
-            &data[done..done + len],
-        )?;
-        done += len;
-    }
-    Ok(())
 }
 
 fn read_btree_node0(
@@ -1302,8 +1568,10 @@ fn read_btree_node0(
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_btree_node(
     dev: &dyn BlockDevice,
+    tx_stage: Option<&BTreeMap<u64, [u8; 512]>>,
     overlay: &BTreeMap<u64, Vec<u8>>,
     block_size: u32,
     _fork: &HfsForkData,
@@ -1323,8 +1591,9 @@ fn read_btree_node(
         let pblk = map_logical_in_extents(exts, lblk)
             .ok_or_else(|| Error::Corrupt(format!("B-tree node {node_idx} out of extents")))?;
         let n = (nsz - copied).min(bs - in_blk);
-        read_with_overlay(
+        read_with_layers(
             dev,
+            tx_stage,
             overlay,
             pblk as u64 * bs as u64 + in_blk as u64,
             &mut buf[copied..copied + n],
@@ -1335,14 +1604,13 @@ fn read_btree_node(
 }
 
 fn write_btree_node(
-    dev: &dyn BlockDevice,
-    block_size: u32,
+    st: &mut HfsState,
     exts: &[HfsExtent],
     node_idx: u32,
     data: &[u8],
 ) -> Result<()> {
     let nsz = data.len();
-    let bs = block_size as usize;
+    let bs = st.block_size as usize;
     let byte_off = node_idx as u64 * nsz as u64;
     let mut copied = 0usize;
     while copied < nsz {
@@ -1352,8 +1620,7 @@ fn write_btree_node(
         let pblk = map_logical_in_extents(exts, lblk)
             .ok_or_else(|| Error::Corrupt(format!("B-tree node {node_idx} out of extents")))?;
         let n = (nsz - copied).min(bs - in_blk);
-        write_all_at(
-            dev,
+        st.stage_write_bytes(
             pblk as u64 * bs as u64 + in_blk as u64,
             &data[copied..copied + n],
         )?;

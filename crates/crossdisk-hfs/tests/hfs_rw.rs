@@ -6,7 +6,7 @@ use crossdisk_core::{
     write_all_at,
 };
 use crossdisk_hfs::journal::{JournalHeader, JournalInfoBlock, calc_apple_checksum};
-use crossdisk_hfs::{HfsFs, format_hfs};
+use crossdisk_hfs::{HfsCrashPoint, HfsFs, format_hfs};
 use crossdisk_testkit::{TempWorkDir, seven_zip_extract, skip_external};
 
 fn read_all(fs: &HfsFs, id: u64) -> Vec<u8> {
@@ -36,6 +36,7 @@ fn run_hfs_rw_suite(hfsx: bool, with_journal: bool) {
         dev,
         &OpenOptions {
             writable: true,
+            allow_unjournaled_rw: !with_journal,
             ..Default::default()
         },
     )
@@ -173,6 +174,7 @@ fn hfs_extents_overflow_more_than_8_extents() {
         dev,
         &OpenOptions {
             writable: true,
+            allow_unjournaled_rw: true,
             ..Default::default()
         },
     )
@@ -211,6 +213,7 @@ fn hfs_fill_until_nospace_then_delete() {
         dev,
         &OpenOptions {
             writable: true,
+            allow_unjournaled_rw: true,
             ..Default::default()
         },
     )
@@ -311,4 +314,123 @@ fn hfs_jnlx_dirty_journal_replay_ro_and_rw() {
     let mut vh = [0u8; 512];
     read_exact_at(&dev, 1024, &mut vh).unwrap();
     assert_eq!(u32::from_be_bytes(vh[64..68].try_into().unwrap()), 999);
+}
+
+#[test]
+fn hfs_unjournaled_defaults_to_read_only_without_allow_flag() {
+    let tmp = TempWorkDir::new("hfs_ro_default");
+    let img = tmp.create_zero_image("hfs_noj.img", 8 * 1024 * 1024);
+    {
+        let dev = FileBlockDevice::open(&img, true).unwrap();
+        format_hfs(&dev, "NoJnl", false, false).unwrap();
+    }
+    let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+    let fs = HfsFs::open(
+        dev,
+        &OpenOptions {
+            writable: true,
+            allow_unjournaled_rw: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fs.volume().read_only);
+    assert!(matches!(
+        fs.create(fs.root(), "blocked.txt", NodeKind::File),
+        Err(Error::ReadOnly)
+    ));
+}
+
+#[test]
+fn hfs_jnlx_wal_crash_after_journal_commit_replays_cleanly() {
+    let tmp = TempWorkDir::new("hfs_jnlx_crash");
+    let img = tmp.create_zero_image("wal_crash.img", 16 * 1024 * 1024);
+    {
+        let dev = FileBlockDevice::open(&img, true).unwrap();
+        format_hfs(&dev, "WalCrash", false, true).unwrap();
+    }
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = HfsFs::open(
+            dev,
+            &OpenOptions {
+                writable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let f0 = fs.create(fs.root(), "base.txt", NodeKind::File).unwrap();
+        fs.write(f0, 0, b"before-crash").unwrap();
+
+        fs.set_crash_point(HfsCrashPoint::AfterJournalCommitBeforeInPlace);
+        let err = fs.create(fs.root(), "wal_file.txt", NodeKind::File).unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        // Poisoned instance blocks further mutations
+        assert!(fs.create(fs.root(), "nope.txt", NodeKind::File).is_err());
+    }
+
+    // Reopen RW: JNLx WAL must replay wal_file.txt cleanly without corruption!
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = HfsFs::open(
+            dev,
+            &OpenOptions {
+                writable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(fs.volume().notes.as_deref().unwrap_or("").contains("replayed"));
+        fs.check_invariants().unwrap();
+        assert_eq!(
+            read_all(&fs, fs.lookup(fs.root(), "base.txt").unwrap()),
+            b"before-crash"
+        );
+        assert!(fs.lookup(fs.root(), "wal_file.txt").is_ok());
+        fs.unmount().unwrap();
+    }
+}
+
+#[test]
+fn hfs_surprise_unplug_after_flush_has_clean_unmounted_bit() {
+    let tmp = TempWorkDir::new("hfs_unplug_clean");
+    let img = tmp.create_zero_image("unplug.img", 16 * 1024 * 1024);
+    {
+        let dev = FileBlockDevice::open(&img, true).unwrap();
+        format_hfs(&dev, "CleanUnplug", false, true).unwrap();
+    }
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = HfsFs::open(
+            dev,
+            &OpenOptions {
+                writable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let f = fs.create(fs.root(), "file.bin", NodeKind::File).unwrap();
+        fs.write(f, 0, b"data-survives-unplug").unwrap();
+        // Flush (like WinFsp cleanup() does) and drop WITHOUT calling unmount()!
+        fs.flush().unwrap();
+        std::mem::forget(fs);
+    }
+
+    let dev = FileBlockDevice::open(&img, false).unwrap();
+    let mut vh = [0u8; 512];
+    read_exact_at(&dev, 1024, &mut vh).unwrap();
+    let attrs = u32::from_be_bytes(vh[4..8].try_into().unwrap());
+    assert_ne!(attrs & (1 << 13), 0, "K_HFS_VOLUME_JOURNALED_BIT must stay set");
+    assert_ne!(attrs & (1 << 8), 0, "K_HFS_VOLUME_UNMOUNTED_BIT must be set when idle");
+
+    let jib_blk = u32::from_be_bytes(vh[12..16].try_into().unwrap());
+    let mut jib_buf = [0u8; 512];
+    read_exact_at(&dev, jib_blk as u64 * 4096, &mut jib_buf).unwrap();
+    let jib = JournalInfoBlock::parse(&jib_buf).unwrap();
+    let mut jhdr_buf = [0u8; 512];
+    read_exact_at(&dev, jib.offset, &mut jhdr_buf).unwrap();
+    let jhdr = JournalHeader::parse(&jhdr_buf).unwrap();
+    assert_eq!(jhdr.start, jhdr.end, "journal must be clean after flush");
 }

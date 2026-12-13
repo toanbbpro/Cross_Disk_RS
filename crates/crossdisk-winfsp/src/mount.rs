@@ -14,13 +14,18 @@ pub struct MountHandle {
     fs: Arc<dyn Filesystem>,
     host: Option<FileSystemHost<CrossDiskContext, FineGuard>>,
     stop_flag: Arc<(Mutex<bool>, Condvar)>,
-    flush_thread: Option<JoinHandle<()>>,
+    disconnected: Arc<AtomicBool>,
+    watchdog_thread: Option<JoinHandle<()>>,
     unmounted: AtomicBool,
 }
 
 impl MountHandle {
     pub fn mount_point(&self) -> &str {
         &self.mount_point
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire) || self.fs.is_disconnected()
     }
 
     pub fn unmount(mut self) -> Result<()> {
@@ -36,14 +41,20 @@ impl MountHandle {
             *lock.lock().unwrap() = true;
             cv.notify_all();
         }
-        if let Some(t) = self.flush_thread.take() {
+        if let Some(t) = self.watchdog_thread.take() {
             let _ = t.join();
         }
         if let Some(mut host) = self.host.take() {
             host.unmount();
             host.stop();
         }
-        self.fs.unmount()
+        if self.is_disconnected() {
+            return Ok(());
+        }
+        match self.fs.unmount() {
+            Err(Error::DeviceDisconnected) => Ok(()),
+            other => other,
+        }
     }
 }
 
@@ -87,6 +98,7 @@ pub fn mount(fs: Arc<dyn Filesystem>, drive: &str) -> Result<MountHandle> {
         .persistent_acls(false)
         .read_only_volume(vol.read_only)
         .post_cleanup_when_modified_only(true)
+        .flush_and_purge_on_cleanup(true)
         .filesystem_name(format!("CrossDisk-{}", vol.fs_name));
 
     let ctx = CrossDiskContext::new(fs.clone());
@@ -98,33 +110,43 @@ pub fn mount(fs: Arc<dyn Filesystem>, drive: &str) -> Result<MountHandle> {
         .map_err(|e| Error::Io(std::io::Error::other(format!("WinFsp start: {e:?}"))))?;
 
     let stop_flag = Arc::new((Mutex::new(false), Condvar::new()));
-    let flush_thread = if !vol.read_only {
-        let fs_bg = fs.clone();
-        let stop_bg = stop_flag.clone();
-        Some(thread::spawn(move || {
-            let (lock, cv) = &*stop_bg;
-            let mut stopped = lock.lock().unwrap();
-            while !*stopped {
-                let (guard, _) = cv.wait_timeout(stopped, Duration::from_secs(5)).unwrap();
-                stopped = guard;
-                if *stopped {
+    let disconnected = Arc::new(AtomicBool::new(false));
+    let fs_bg = fs.clone();
+    let stop_bg = stop_flag.clone();
+    let disc_bg = disconnected.clone();
+    let read_only = vol.read_only;
+    let watchdog_thread = Some(thread::spawn(move || {
+        let (lock, cv) = &*stop_bg;
+        let mut stopped = lock.lock().unwrap();
+        while !*stopped {
+            let (guard, _) = cv.wait_timeout(stopped, Duration::from_secs(1)).unwrap();
+            stopped = guard;
+            if *stopped {
+                break;
+            }
+            drop(stopped);
+            if fs_bg.check_online().is_err() || fs_bg.is_disconnected() {
+                disc_bg.store(true, Ordering::Release);
+                break;
+            }
+            if !read_only {
+                let _ = fs_bg.flush();
+                if fs_bg.is_disconnected() {
+                    disc_bg.store(true, Ordering::Release);
                     break;
                 }
-                drop(stopped);
-                let _ = fs_bg.flush();
-                stopped = lock.lock().unwrap();
             }
-        }))
-    } else {
-        None
-    };
+            stopped = lock.lock().unwrap();
+        }
+    }));
 
     Ok(MountHandle {
         mount_point,
         fs,
         host: Some(host),
         stop_flag,
-        flush_thread,
+        disconnected,
+        watchdog_thread,
         unmounted: AtomicBool::new(false),
     })
 }

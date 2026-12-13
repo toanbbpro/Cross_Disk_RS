@@ -1,10 +1,11 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crossdisk_core::{FileBlockDevice, OpenOptions};
+use crossdisk_core::{BlockDevice, Error, FileBlockDevice, OpenOptions, Result as CoreResult};
 use crossdisk_hfs::format_hfs;
 use crossdisk_testkit::{
     TempWorkDir, assert_apfsck_clean, assert_e2fsck_clean, mkapfs, mke2fs, skip_external,
@@ -177,8 +178,8 @@ fn winfsp_hfs_and_apfs_rw_mount() {
             None,
             &OpenOptions {
                 writable: true,
-                password: None,
                 experimental_apfs_rw: true,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -198,4 +199,143 @@ fn winfsp_hfs_and_apfs_rw_mount() {
         handle.unmount().unwrap();
     }
     assert_apfsck_clean(&apfs_img);
+}
+
+struct UnpluggableBlockDevice {
+    inner: Arc<FileBlockDevice>,
+    unplugged: AtomicBool,
+}
+
+impl UnpluggableBlockDevice {
+    fn new(inner: Arc<FileBlockDevice>) -> Self {
+        Self {
+            inner,
+            unplugged: AtomicBool::new(false),
+        }
+    }
+
+    fn trip_unplug(&self) {
+        self.unplugged.store(true, Ordering::SeqCst);
+    }
+}
+
+impl BlockDevice for UnpluggableBlockDevice {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn is_read_only(&self) -> bool {
+        self.inner.is_read_only()
+    }
+
+    fn is_disconnected(&self) -> bool {
+        self.unplugged.load(Ordering::Acquire) || self.inner.is_disconnected()
+    }
+
+    fn check_online(&self) -> CoreResult<()> {
+        if self.is_disconnected() {
+            Err(Error::DeviceDisconnected)
+        } else {
+            self.inner.check_online()
+        }
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> CoreResult<usize> {
+        if self.is_disconnected() {
+            return Err(Error::DeviceDisconnected);
+        }
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> CoreResult<usize> {
+        if self.is_disconnected() {
+            return Err(Error::DeviceDisconnected);
+        }
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&self) -> CoreResult<()> {
+        if self.is_disconnected() {
+            return Err(Error::DeviceDisconnected);
+        }
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn winfsp_surprise_unplug_immediately_after_file_close_preserves_data_and_auto_unmounts() {
+    if skip_external() || init_winfsp().is_err() {
+        return;
+    }
+    let _guard = MOUNT_LOCK.lock().unwrap();
+
+    let tmp = TempWorkDir::new("winfsp_surprise_unplug");
+    let img = tmp.create_zero_image("ext4_unplug.img", 32 * 1024 * 1024);
+    mke2fs(&img, "ext4", 4096, &[], None);
+
+    let drive = pick_free_drive_letter();
+    let root = PathBuf::from(format!("{drive}\\"));
+    let payload: Vec<u8> = (0..(256 * 1024)).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+
+    {
+        let raw = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let unplug_dev = Arc::new(UnpluggableBlockDevice::new(raw));
+        let fs = open_filesystem(
+            unplug_dev.clone(),
+            None,
+            &OpenOptions {
+                writable: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let handle = mount(fs, &drive).unwrap();
+        for _ in 0..20 {
+            if root.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        let target = root.join("unplug_256k.bin");
+        fs::write(&target, &payload).unwrap();
+
+        // Simulate abrupt cable pull 0ms after close without clicking Unmount.
+        unplug_dev.trip_unplug();
+
+        assert!(fs::write(root.join("after_unplug.txt"), b"must-fail").is_err());
+
+        for _ in 0..30 {
+            if handle.is_disconnected() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            handle.is_disconnected(),
+            "WinFsp watchdog must observe DeviceDisconnected within 3s"
+        );
+        handle.unmount().unwrap();
+    }
+
+    assert_e2fsck_clean(&img);
+
+    let ro_dev = Arc::new(FileBlockDevice::open(&img, false).unwrap());
+    let ro_fs = open_filesystem(ro_dev, None, &OpenOptions::default()).unwrap();
+    let fid = ro_fs.lookup(ro_fs.root(), "unplug_256k.bin").unwrap();
+    let mut read_back = vec![0u8; payload.len()];
+    let mut off = 0usize;
+    while off < read_back.len() {
+        let n = ro_fs.read(fid, off as u64, &mut read_back[off..]).unwrap();
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    read_back.truncate(off);
+    assert_eq!(read_back, payload);
 }

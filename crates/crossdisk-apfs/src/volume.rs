@@ -5,8 +5,13 @@ use crate::obj::{ObjHeader, le_u16, le_u32, le_u64, verify_checksum};
 pub const APFS_MAGIC: u32 = 0x4253_5041; // "APSB"
 
 pub const APFS_INCOMPAT_CASE_INSENSITIVE: u64 = 0x0000_0001;
+pub const APFS_INCOMPAT_ENC_ROLLED: u64 = 0x0000_0004;
 pub const APFS_INCOMPAT_NORMALIZATION_INSENSITIVE: u64 = 0x0000_0008;
+pub const APFS_INCOMPAT_DATALESS_SNAPS: u64 = 0x0000_0010;
 pub const APFS_INCOMPAT_SEALED_VOLUME: u64 = 0x0000_0020;
+pub const APFS_INCOMPAT_INCOMPLETE_RESTORE: u64 = 0x0000_0040;
+pub const APFS_RW_SUPPORTED_INCOMPAT: u64 =
+    APFS_INCOMPAT_CASE_INSENSITIVE | APFS_INCOMPAT_NORMALIZATION_INSENSITIVE;
 
 pub const APFS_FS_UNENCRYPTED: u64 = 0x0000_0001;
 
@@ -15,7 +20,15 @@ pub const APFS_VOL_ROLE_SYSTEM: u16 = 0x0001;
 pub const APFS_VOL_ROLE_RECOVERY: u16 = 0x0004;
 pub const APFS_VOL_ROLE_VM: u16 = 0x0008;
 pub const APFS_VOL_ROLE_PREBOOT: u16 = 0x0010;
+pub const APFS_VOL_ROLE_INSTALLER: u16 = 0x0020;
 pub const APFS_VOL_ROLE_DATA: u16 = 0x0040;
+pub const APFS_VOL_ROLE_BASEBAND: u16 = 0x0080;
+pub const APFS_VOL_ROLE_UPDATE: u16 = 0x00C0;
+pub const APFS_VOL_ROLE_XART: u16 = 0x0100;
+pub const APFS_VOL_ROLE_HARDWARE: u16 = 0x0140;
+pub const APFS_VOL_ROLE_BACKUP: u16 = 0x0180;
+pub const APFS_VOL_ROLE_SIDECAR: u16 = 0x0200;
+pub const APFS_VOL_ROLE_ENTERPRISE: u16 = 0x0280;
 
 #[derive(Debug, Clone)]
 pub struct ApfsSuperblock {
@@ -40,6 +53,8 @@ pub struct ApfsSuperblock {
     pub total_blocks_freed: u64,
     pub vol_uuid: [u8; 16],
     pub fs_flags: u64,
+    pub root_to_xid: u64,
+    pub snap_meta_ext_oid: u64,
     pub volname: String,
     pub role: u16,
 }
@@ -82,6 +97,12 @@ impl ApfsSuperblock {
         let end = name_slice.iter().position(|&b| b == 0).unwrap_or(256);
         let volname = String::from_utf8_lossy(&name_slice[..end]).to_string();
         let role = le_u16(&raw, 0x3C4);
+        let root_to_xid = le_u64(&raw, 0x3C8);
+        let snap_meta_ext_oid = if raw.len() >= 0x3F0 {
+            le_u64(&raw, 0x3E8)
+        } else {
+            0
+        };
 
         Ok(Self {
             raw,
@@ -105,6 +126,8 @@ impl ApfsSuperblock {
             total_blocks_freed,
             vol_uuid,
             fs_flags,
+            root_to_xid,
+            snap_meta_ext_oid,
             volname,
             role,
         })
@@ -128,6 +151,14 @@ impl ApfsSuperblock {
         (self.incompat_features & APFS_INCOMPAT_SEALED_VOLUME) != 0
     }
 
+    pub fn is_backup_role(&self) -> bool {
+        (self.role & APFS_VOL_ROLE_BACKUP) == APFS_VOL_ROLE_BACKUP
+    }
+
+    pub fn is_rw_safe_role(&self) -> bool {
+        matches!(self.role, APFS_VOL_ROLE_NONE | APFS_VOL_ROLE_DATA)
+    }
+
     pub fn is_auxiliary_role(&self) -> bool {
         matches!(
             self.role,
@@ -135,6 +166,11 @@ impl ApfsSuperblock {
                 | APFS_VOL_ROLE_PREBOOT
                 | APFS_VOL_ROLE_VM
                 | APFS_VOL_ROLE_RECOVERY
+                | APFS_VOL_ROLE_INSTALLER
+                | APFS_VOL_ROLE_BASEBAND
+                | APFS_VOL_ROLE_UPDATE
+                | APFS_VOL_ROLE_XART
+                | APFS_VOL_ROLE_HARDWARE
         )
     }
 }

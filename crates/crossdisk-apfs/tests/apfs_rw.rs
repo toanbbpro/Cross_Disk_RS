@@ -9,8 +9,8 @@ use unicode_normalization::UnicodeNormalization;
 fn rw_opts() -> OpenOptions {
     OpenOptions {
         writable: true,
-        password: None,
         experimental_apfs_rw: true,
+        ..Default::default()
     }
 }
 
@@ -46,8 +46,8 @@ fn apfs_rw_mkdir_files_overwrite_truncate_rename_remove_unicode() {
             dev,
             &OpenOptions {
                 writable: true,
-                password: None,
                 experimental_apfs_rw: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -328,4 +328,281 @@ fn apfs_crash_after_checkpoint_before_block0_recovers_new_state_from_ring() {
     let root = fs.root();
     assert_eq!(read_all(&fs, fs.lookup(root, "base.txt").unwrap()), b"v0");
     assert!(fs.lookup(root, "ring_only.txt").is_ok());
+}
+
+#[test]
+fn apfs_crash_after_spaceman_before_checkpoint_recovers_old_state() {
+    if skip_external() {
+        return;
+    }
+    let dir = TempWorkDir::new("apfs_crash_spaceman");
+    let img = dir.create_zero_image("apfs_crash_spaceman.img", 64 * 1024 * 1024);
+    mkapfs(&img, "CrashSm");
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let root = fs.root();
+        let f = fs.create(root, "anchor.txt", NodeKind::File).unwrap();
+        fs.write(f, 0, b"safe-v1").unwrap();
+
+        fs.set_crash_point(Some(CrashPoint::AfterSpacemanBeforeCheckpoint));
+        let err = fs
+            .create(root, "uncommitted_sm.txt", NodeKind::File)
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+    }
+
+    assert_apfsck_clean(&img);
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let root = fs.root();
+        assert_eq!(
+            read_all(&fs, fs.lookup(root, "anchor.txt").unwrap()),
+            b"safe-v1"
+        );
+        assert!(matches!(
+            fs.lookup(root, "uncommitted_sm.txt"),
+            Err(Error::NotFound)
+        ));
+
+        let f2 = fs.create(root, "post_recovery.txt", NodeKind::File).unwrap();
+        fs.write(f2, 0, b"ok-after-sm-crash").unwrap();
+    }
+
+    assert_apfsck_clean(&img);
+}
+
+#[test]
+fn apfs_inplace_overwrite_crash_preserves_old_file_bytes() {
+    if skip_external() {
+        return;
+    }
+    let dir = TempWorkDir::new("apfs_cow_overwrite");
+    let img = dir.create_zero_image("apfs_cow_overwrite.img", 64 * 1024 * 1024);
+    mkapfs(&img, "CowOW");
+
+    let orig = vec![0x11u8; 16 * 1024];
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let f = fs.create(fs.root(), "doc.bin", NodeKind::File).unwrap();
+        fs.write(f, 0, &orig).unwrap();
+    }
+    assert_apfsck_clean(&img);
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let f = fs.lookup(fs.root(), "doc.bin").unwrap();
+        fs.set_crash_point(Some(CrashPoint::AfterDataBeforeCheckpoint));
+        let partial = vec![0x99u8; 8192];
+        let err = fs.write(f, 2048, &partial).unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+    }
+
+    assert_apfsck_clean(&img);
+
+    let dev = Arc::new(FileBlockDevice::open(&img, false).unwrap());
+    let fs = ApfsFs::open(dev, &OpenOptions::default()).unwrap();
+    let f = fs.lookup(fs.root(), "doc.bin").unwrap();
+    assert_eq!(read_all(&fs, f), orig);
+}
+
+#[test]
+fn apfs_cloned_file_write_and_delete_preserves_sibling() {
+    if skip_external() {
+        return;
+    }
+    let dir = TempWorkDir::new("apfs_clone");
+    let img = dir.create_zero_image("apfs_clone.img", 64 * 1024 * 1024);
+    mkapfs(&img, "Clone");
+
+    let orig = vec![b'A'; 12 * 1024];
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let root = fs.root();
+        let f = fs.create(root, "orig.bin", NodeKind::File).unwrap();
+        fs.write(f, 0, &orig).unwrap();
+        fs.debug_clone_file(root, "orig.bin", "clone_edit.bin").unwrap();
+        fs.debug_clone_file(root, "orig.bin", "clone_del.bin").unwrap();
+    }
+    assert_apfsck_clean(&img);
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let root = fs.root();
+        let edit_id = fs.lookup(root, "clone_edit.bin").unwrap();
+        fs.write(edit_id, 4096, &vec![b'B'; 4096]).unwrap();
+        fs.remove(root, "clone_del.bin").unwrap();
+    }
+    assert_apfsck_clean(&img);
+
+    let dev = Arc::new(FileBlockDevice::open(&img, false).unwrap());
+    let fs = ApfsFs::open(dev, &OpenOptions::default()).unwrap();
+    let root = fs.root();
+    assert_eq!(read_all(&fs, fs.lookup(root, "orig.bin").unwrap()), orig);
+    let mut expect_edit = vec![b'A'; 12 * 1024];
+    expect_edit[4096..8192].fill(b'B');
+    assert_eq!(
+        read_all(&fs, fs.lookup(root, "clone_edit.bin").unwrap()),
+        expect_edit
+    );
+    assert!(matches!(fs.lookup(root, "clone_del.bin"), Err(Error::NotFound)));
+}
+
+#[test]
+fn apfs_timemachine_multi_volume_and_snapshot_guards_force_ro() {
+    if skip_external() {
+        return;
+    }
+    use crossdisk_apfs::btree::ApfsBTreeNode;
+    use crossdisk_apfs::check_apfs_container_protection;
+    use crossdisk_apfs::container::load_latest_container;
+    use crossdisk_apfs::obj::{le_u64, put_le_u16, put_le_u32, put_le_u64, stamp_checksum};
+    use crossdisk_apfs::omap::{compare_omap_keys, make_omap_key, omap_lookup, read_omap_phys};
+    use crossdisk_apfs::volume::APFS_VOL_ROLE_BACKUP;
+
+    let dir = TempWorkDir::new("apfs_tm_guards");
+    let img = dir.create_zero_image("apfs_tm_clean.img", 32 * 1024 * 1024);
+    mkapfs(&img, "CleanAPFS");
+
+    // Baseline clean container is not protected.
+    let base_bytes = fs::read(&img).unwrap();
+    {
+        let dev = Arc::new(MemBlockDevice::from_vec(base_bytes.clone(), 4096, false));
+        assert!(check_apfs_container_protection(dev.as_ref()).is_none());
+    }
+
+    // Sub-case A: .timemachine directory marker forces container RO even when RW requested.
+    {
+        let tm_img = dir.path.join("apfs_tm_marker.img");
+        fs::write(&tm_img, &base_bytes).unwrap();
+        {
+            let dev = Arc::new(FileBlockDevice::open(&tm_img, true).unwrap());
+            let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+            fs.create(fs.root(), ".timemachine", NodeKind::Dir).unwrap();
+        }
+        let dev = Arc::new(FileBlockDevice::open(&tm_img, true).unwrap());
+        let reason = check_apfs_container_protection(dev.as_ref());
+        assert!(reason.as_deref().is_some_and(|r| r.contains("Time Machine")));
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        assert!(fs.volume().read_only);
+        assert!(matches!(
+            fs.create(fs.root(), "blocked.txt", NodeKind::File),
+            Err(Error::ReadOnly)
+        ));
+    }
+
+    // Sub-case B: Secondary volume (fs_oids[1]) with APFS_VOL_ROLE_BACKUP locks volume 0 RO.
+    {
+        let mut buf = base_bytes.clone();
+        let ro_dev = MemBlockDevice::from_vec(buf.clone(), 4096, true);
+        let loaded = load_latest_container(&ro_dev).unwrap();
+        let bs = loaded.nx.block_size as usize;
+        let xid = loaded.nx.header.xid;
+        let c_omap = read_omap_phys(&ro_dev, loaded.nx.block_size, loaded.nx.omap_oid).unwrap();
+        let e0 = omap_lookup(
+            &ro_dev,
+            loaded.nx.block_size,
+            c_omap.tree_oid,
+            loaded.nx.fs_oids[0],
+            xid,
+        )
+        .unwrap()
+        .unwrap();
+
+        let p2 = loaded.nx.block_count - 16;
+        let new_fs_oid = loaded.nx.next_oid.max(0x410);
+        let src_off = e0.paddr as usize * bs;
+        let dst_off = p2 as usize * bs;
+        buf[dst_off..dst_off + bs].copy_from_slice(&base_bytes[src_off..src_off + bs]);
+        put_le_u64(&mut buf[dst_off..dst_off + bs], 0x08, new_fs_oid);
+        put_le_u16(&mut buf[dst_off..dst_off + bs], 0x3C4, APFS_VOL_ROLE_BACKUP);
+        stamp_checksum(&mut buf[dst_off..dst_off + bs]);
+
+        let tree_off = c_omap.tree_oid as usize * bs;
+        let mut tree = ApfsBTreeNode::parse(&buf[tree_off..tree_off + bs], 16, 16).unwrap();
+        let mut omap_val = vec![0u8; 16];
+        put_le_u32(&mut omap_val, 0, e0.flags);
+        put_le_u32(&mut omap_val, 4, bs as u32);
+        put_le_u64(&mut omap_val, 8, p2);
+        tree.records.push((make_omap_key(new_fs_oid, xid), omap_val));
+        tree.records.sort_by(|a, b| compare_omap_keys(&a.0, &b.0));
+        if let Some(ref mut info) = tree.info {
+            info.bt_key_count = tree.records.len() as u64;
+        }
+        let serialized_tree = tree.serialize(bs).unwrap();
+        buf[tree_off..tree_off + bs].copy_from_slice(&serialized_tree);
+
+        for blk in [0usize, loaded.desc_block as usize] {
+            let off = blk * bs;
+            put_le_u64(&mut buf[off..off + bs], 0xB8 + 8, new_fs_oid);
+            if le_u64(&buf[off..off + bs], 0x58) <= new_fs_oid {
+                put_le_u64(&mut buf[off..off + bs], 0x58, new_fs_oid + 1);
+            }
+            stamp_checksum(&mut buf[off..off + bs]);
+        }
+
+        let dev = Arc::new(MemBlockDevice::from_vec(buf, bs as u32, false));
+        let reason = check_apfs_container_protection(dev.as_ref());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Time Machine backup volume")),
+            "unexpected reason: {reason:?}"
+        );
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        assert!(fs.volume().read_only);
+    }
+
+    // Sub-case C: Volume omap om_snap_count > 0 locks container RO.
+    {
+        let mut buf = base_bytes.clone();
+        let ro_dev = MemBlockDevice::from_vec(buf.clone(), 4096, true);
+        let loaded = load_latest_container(&ro_dev).unwrap();
+        let bs = loaded.nx.block_size as usize;
+        let c_omap = read_omap_phys(&ro_dev, loaded.nx.block_size, loaded.nx.omap_oid).unwrap();
+        let e0 = omap_lookup(
+            &ro_dev,
+            loaded.nx.block_size,
+            c_omap.tree_oid,
+            loaded.nx.fs_oids[0],
+            loaded.nx.header.xid,
+        )
+        .unwrap()
+        .unwrap();
+        let apsb = crossdisk_apfs::volume::read_apsb(&ro_dev, bs as u32, e0.paddr).unwrap();
+        let vol_omap_off = apsb.omap_oid as usize * bs;
+        put_le_u32(&mut buf[vol_omap_off..vol_omap_off + bs], 0x24, 1);
+        stamp_checksum(&mut buf[vol_omap_off..vol_omap_off + bs]);
+
+        let dev = Arc::new(MemBlockDevice::from_vec(buf, bs as u32, false));
+        assert!(check_apfs_container_protection(dev.as_ref()).is_some());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        assert!(fs.volume().read_only);
+    }
+
+    // Sub-case D: Non-empty spaceman free queue (sm_fq[1].sfq_count = 5) locks container RO.
+    {
+        let mut buf = base_bytes;
+        let ro_dev = MemBlockDevice::from_vec(buf.clone(), 4096, true);
+        let loaded = load_latest_container(&ro_dev).unwrap();
+        let bs = loaded.nx.block_size as usize;
+        let sm_map = &loaded.ephemeral_map[&loaded.nx.spaceman_oid];
+        let sm_off = sm_map.paddr as usize * bs;
+        let sm_bytes = sm_map.size as usize;
+        put_le_u64(&mut buf[sm_off..sm_off + sm_bytes], 0xC8 + 0x28, 5);
+        stamp_checksum(&mut buf[sm_off..sm_off + sm_bytes]);
+
+        let dev = Arc::new(MemBlockDevice::from_vec(buf, bs as u32, false));
+        let reason = check_apfs_container_protection(dev.as_ref());
+        assert!(reason.as_deref().is_some_and(|r| r.contains("free-space queues")));
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        assert!(fs.volume().read_only);
+    }
 }

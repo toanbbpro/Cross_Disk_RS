@@ -14,12 +14,14 @@ Pure-Rust Windows filesystem driver and native desktop app (`egui`/`eframe`) for
 
 | Filesystem | Read | Write | Crash Recovery / Journaling | Notes |
 |---|---|---|---|---|
-| **Ext4** | Yes | Yes | JBD2 2-pass replay (revoke + tag v1/v2/v3 + `0xC03B3998` escape) & ordered-mode journaled metadata transactions | Extent trees, HTree & linear dirs, `64bit`, `metadata_csum` (CRC32c) |
-| **Ext3** | Yes | Yes | JBD2 2-pass replay & ordered-mode journaled writes | Indirect/double/triple block mapping |
-| **Ext2** | Yes | Yes | Ordered data-before-metadata barrier flush | Direct/indirect block mapping |
-| **HFS+ / HFSX** | Yes | Yes | `JNLx` journal replay before mount; primary + alternate VolumeHeader sync | Case-insensitive (`FastUnicodeCompare`) & case-sensitive binary compare, NFD/NFC, >8 extents via Extents Overflow B-tree |
-| **APFS (Unencrypted)** | Yes | Experimental (`--experimental-apfs-rw`) | Copy-on-Write B-trees + 3-step checkpoint descriptor/data ring barrier | Disabled by default; automatically restricted to Read-Only if encrypted, sealed, Fusion, or snapshots exist |
+| **Ext4** | Yes | Yes | JBD2 2-pass replay (revoke + tag v1/v2/v3 + `0xC03B3998` escape) & ordered-mode chunked journaled transactions | Extent trees, HTree & linear dirs, `64bit`, `metadata_csum` (CRC32c) |
+| **Ext3** | Yes | Yes | JBD2 2-pass replay & ordered-mode chunked journaled writes | Indirect/double/triple block mapping |
+| **Ext2** | Yes | Opt-in (`--allow-unjournaled-rw`) | Unjournaled: defaults to Read-Only; ordered synchronous flush when opted in | Direct/indirect block mapping |
+| **HFS+ / HFSX** | Yes | Journaled / Opt-in | `JNLx` WAL commit + replay before mount; primary + alternate VolumeHeader sync; unjournaled defaults to Read-Only unless `--allow-unjournaled-rw` | Case-insensitive (`FastUnicodeCompare`) & case-sensitive binary compare, NFD/NFC, >8 extents via Extents Overflow B-tree |
+| **APFS (Unencrypted)** | Yes | Experimental (`--experimental-apfs-rw`) | CoW B-trees, CoW overwrite & extent refcnt tracking, CoW Spaceman ring, 4-step `NXSB` checkpoint barrier | Disabled by default; **container-wide hard Read-Only lock** if any Time Machine volume/store, snapshot, active reaper, pending free queue, encrypted, sealed, or Fusion volume exists |
 | **APFS (Encrypted)** | Yes | Read-Only | Container checkpoint ring discovery | Password unlock via Apple `keys`/`recs` keybags (DER + PBKDF2-HMAC-SHA256 + RFC 3394 AES-KW + AES-XTS-128). Hardware-bound T2 / Apple Silicon volumes cannot be unlocked outside macOS |
+
+> **Power-Loss & Hot-Unplug Safety:** RW physical disk & image I/O uses `FILE_FLAG_WRITE_THROUGH` + explicit `FlushFileBuffers` barriers, overlapping-volume `FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME` locking on Windows, synchronous WinFsp `flush_and_purge_on_cleanup` on handle close, clean-idle unmounted marking (`HFS+`/`Ext4`), and a 1-second hardware disconnect watchdog that auto-detaches stale drive letters without flushing corrupted state when a USB drive is pulled without Unmount.
 
 > **APFS compression:** Inline `com.apple.decmpfs` uncompressed (type 1) and zlib (type 3) files are decompressed transparently on read. LZVN/LZFSE/resource-fork compressed files are currently unsupported.
 
@@ -50,10 +52,13 @@ crates/
 # Mount Read-Only on X:
 .\dist\crossdisk.exe mount --image .\disk.img --drive X:
 
-# Mount Read-Write on X: (Ext2/3/4, HFS+/HFSX)
+# Mount Read-Write on X: (Ext3/Ext4, journaled HFS+/HFSX)
 .\dist\crossdisk.exe mount --image .\disk.img --drive X: --rw
 
-# Mount unencrypted APFS Read-Write (experimental)
+# Mount unjournaled legacy filesystems (Ext2 / HFS+ without JNLx) Read-Write
+.\dist\crossdisk.exe mount --image .\ext2.img --drive X: --rw --allow-unjournaled-rw
+
+# Mount unencrypted APFS Read-Write (experimental; still hard-locked RO on Time Machine / snapshot containers)
 .\dist\crossdisk.exe mount --image .\apfs.img --drive X: --rw --experimental-apfs-rw
 
 # Mount password-encrypted APFS Read-Only (reads password from stdin)
@@ -79,3 +84,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 # Build LTO static-CRT release binaries
 cargo build --release --workspace
 ```
+
+## License
+
+This project is licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).

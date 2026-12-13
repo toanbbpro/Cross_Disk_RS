@@ -17,26 +17,29 @@ use crate::cow::{CowTxn, TreeKind};
 use crate::crypto::{DecryptingBlockDevice, unlock_volume_from_container};
 use crate::fstree::{
     APFS_INODE_NO_RSRC_FORK, APFS_MIN_USER_INO_NUM, APFS_ROOT_DIR_INO_NUM, APFS_TYPE_DIR_REC,
-    APFS_TYPE_FILE_EXTENT, APFS_TYPE_XATTR, ApfsDrec, ApfsDstream, ApfsFileExtent, ApfsInode,
-    DT_DIR, DT_REG, S_IFDIR_U16, S_IFREG_U16, compare_fs_keys_with_mode,
-    decompress_inline_decmpfs, key_obj_id, key_type, make_drec_key, make_dstream_id_key,
-    make_file_extent_key, make_inode_key, make_phys_ext_key, make_xattr_key, parse_inline_xattr,
-    serialize_dstream_id_val, serialize_phys_ext_val,
+    APFS_TYPE_EXTENT, APFS_TYPE_FILE_EXTENT, APFS_TYPE_XATTR, ApfsDrec, ApfsDstream,
+    ApfsFileExtent, ApfsInode, DT_DIR, DT_REG, S_IFDIR_U16, S_IFREG_U16,
+    compare_fs_keys_with_mode, decompress_inline_decmpfs, key_obj_id, key_type, make_drec_key,
+    make_dstream_id_key, make_file_extent_key, make_inode_key, make_phys_ext_key, make_xattr_key,
+    parse_inline_xattr, parse_phys_ext_val, serialize_dstream_id_val, serialize_phys_ext_val,
 };
 use crate::obj::{
     OBJ_EPHEMERAL, OBJ_PHYSICAL, OBJ_VIRTUAL, OBJECT_TYPE_BTREE, OBJECT_TYPE_CHECKPOINT_MAP,
-    OBJECT_TYPE_FS, OBJECT_TYPE_NX_SUPERBLOCK, OBJECT_TYPE_OMAP, ObjHeader, le_u64, put_le_u32,
-    put_le_u64, stamp_checksum, verify_checksum,
+    OBJECT_TYPE_FS, OBJECT_TYPE_NX_SUPERBLOCK, OBJECT_TYPE_OMAP, ObjHeader, le_u32, le_u64,
+    put_le_u32, put_le_u64, stamp_checksum, verify_checksum,
 };
 use crate::omap::{OmapPhys, make_omap_key, omap_lookup, read_omap_phys};
 use crate::spaceman::Spaceman;
-use crate::volume::{ApfsSuperblock, read_apsb};
+use crate::volume::{
+    APFS_INCOMPAT_DATALESS_SNAPS, APFS_RW_SUPPORTED_INCOMPAT, ApfsSuperblock, read_apsb,
+};
 
 const APFS_INODE_MAINTAIN_DIR_STATS: u64 = 0x0000_0040;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrashPoint {
     AfterDataBeforeCheckpoint,
+    AfterSpacemanBeforeCheckpoint,
     AfterCheckpointBeforeBlock0,
 }
 
@@ -140,25 +143,46 @@ impl ApfsFs {
             && container.nx.data_ring_len() >= 4;
         let sm_mapping = container.ephemeral_map.get(&container.nx.spaceman_oid);
 
-        let mut note_parts = Vec::new();
-        let mut read_only = true;
         let mut spaceman = None;
-
-        if !encrypted
-            && let Some(sm_map) = sm_mapping
+        if let Some(sm_map) = sm_mapping
             && let Ok(sm) = Spaceman::load(dev.as_ref(), &container.nx, sm_map)
         {
             spaceman = Some(sm);
         }
 
+        let protection_reason = inspect_container_protection(
+            dev.as_ref(),
+            &container,
+            &container_omap,
+            spaceman.as_ref(),
+        );
+
+        let mut note_parts = Vec::new();
+        let mut read_only = true;
+        if let Some(ref reason) = protection_reason {
+            note_parts.push(format!("Protected Read-Only: {reason}"));
+        }
+
         if opts.writable {
             if dev.is_read_only() {
                 note_parts.push("Underlying device is read-only".to_string());
+            } else if let Some(reason) = protection_reason {
+                let _ = reason;
             } else if encrypted {
                 note_parts.push("Encrypted APFS is read-only".to_string());
             } else if apsb.is_sealed() {
                 note_parts.push("Sealed APFS system volume is read-only".to_string());
-            } else if apsb.num_snapshots > 0 {
+            } else if !apsb.is_rw_safe_role() {
+                note_parts.push(format!(
+                    "APFS volume role 0x{:04x} is read-only",
+                    apsb.role
+                ));
+            } else if (apsb.incompat_features & !APFS_RW_SUPPORTED_INCOMPAT) != 0 {
+                note_parts.push(format!(
+                    "Unsupported APFS incompat features 0x{:x}; mounted RO",
+                    apsb.incompat_features
+                ));
+            } else if apsb.num_snapshots > 0 || apsb.snap_meta_ext_oid != 0 {
                 note_parts.push("APFS volume with snapshots is read-only".to_string());
             } else if !opts.experimental_apfs_rw {
                 note_parts.push(
@@ -168,9 +192,13 @@ impl ApfsFs {
                 note_parts.push("APFS non-contiguous checkpoint ring is read-only".to_string());
             } else if spaceman.is_none() {
                 note_parts.push("APFS spaceman missing from checkpoint map; mounted RO".to_string());
+            } else if spaceman.as_ref().is_some_and(|s| s.has_fs_reserve()) {
+                note_parts.push("APFS spaceman fs_reserve active; mounted RO".to_string());
+            } else if !spaceman.as_ref().is_some_and(|s| s.supports_cow_commit()) {
+                note_parts.push("APFS spaceman layout lacks CoW internal pool; mounted RO".to_string());
             } else {
                 read_only = false;
-                note_parts.push("Experimental APFS CoW RW enabled".to_string());
+                note_parts.push("APFS True-CoW RW enabled".to_string());
             }
         }
         if encrypted {
@@ -204,6 +232,122 @@ impl ApfsFs {
     #[doc(hidden)]
     pub fn set_crash_point(&self, cp: Option<CrashPoint>) {
         self.state.write().unwrap().crash_point = cp;
+    }
+
+    #[doc(hidden)]
+    pub fn debug_clone_file(&self, parent: NodeId, src_name: &str, dst_name: &str) -> Result<NodeId> {
+        validate_name(dst_name)?;
+        let mut st = self.state.write().unwrap();
+        let mut w = st.begin_work()?;
+        let src_drec_key = make_drec_key(parent, src_name, st.hashed_drec, st.case_insensitive);
+        let (sk, sv) = st
+            .fs_lookup_at(w.vol_omap_root, w.apsb.root_tree_oid, w.xid, &src_drec_key)?
+            .ok_or(Error::NotFound)?;
+        let src_drec = ApfsDrec::parse(&sk, &sv, st.hashed_drec)?;
+        let mut src_inode = st.get_inode_at(&w, src_drec.file_id)?;
+        if src_inode.kind() != NodeKind::File || src_inode.dstream.is_none() {
+            return Err(Error::InvalidName);
+        }
+
+        let dst_drec_key = make_drec_key(parent, dst_name, st.hashed_drec, st.case_insensitive);
+        if st
+            .fs_lookup_at(w.vol_omap_root, w.apsb.root_tree_oid, w.xid, &dst_drec_key)?
+            .is_some()
+        {
+            return Err(Error::Exists);
+        }
+
+        let mut parent_ino = st.get_inode_at(&w, parent)?;
+        let dst_ino = w.apsb.next_obj_id.max(APFS_MIN_USER_INO_NUM);
+        w.apsb.next_obj_id = dst_ino + 1;
+
+        let shared_dstream_id = src_inode.private_id;
+        let refcnt = st
+            .get_dstream_refcnt(w.vol_omap_root, w.apsb.root_tree_oid, w.xid, shared_dstream_id)?
+            .unwrap_or(1);
+
+        let now_ns = now_unix_ns();
+        const APFS_INODE_WAS_CLONED: u64 = 0x0000_0010;
+        src_inode.internal_flags |= APFS_INODE_WAS_CLONED;
+        let dst_inode = ApfsInode {
+            ino: dst_ino,
+            parent_id: parent,
+            private_id: shared_dstream_id,
+            create_time: now_ns,
+            mod_time: now_ns,
+            change_time: now_ns,
+            access_time: now_ns,
+            internal_flags: src_inode.internal_flags | APFS_INODE_WAS_CLONED,
+            nchildren_or_nlink: 1,
+            default_protection_class: src_inode.default_protection_class,
+            write_gen: 1,
+            bsd_flags: src_inode.bsd_flags,
+            mode: src_inode.mode,
+            uncompressed_size: src_inode.uncompressed_size,
+            name: Some(dst_name.to_string()),
+            dstream: src_inode.dstream,
+        };
+        let dst_drec = ApfsDrec {
+            name: dst_name.to_string(),
+            file_id: dst_ino,
+            date_added: now_ns as u64,
+            flags: DT_REG,
+        };
+
+        parent_ino.nchildren_or_nlink += 1;
+        parent_ino.mod_time = now_ns;
+        parent_ino.change_time = now_ns;
+        w.apsb.num_files += 1;
+
+        let fs_kind = st.fs_tree_kind();
+        let bs = st.container.nx.block_size as usize;
+        {
+            let mut txn = CowTxn::new(
+                st.raw_dev.as_ref(),
+                bs,
+                w.xid,
+                &mut w.next_oid,
+                &mut w.spaceman,
+            );
+            txn.fs_put(
+                w.apsb.root_tree_oid,
+                &mut w.vol_omap_root,
+                fs_kind,
+                make_dstream_id_key(shared_dstream_id),
+                serialize_dstream_id_val(refcnt + 1),
+            )?;
+            txn.fs_put(
+                w.apsb.root_tree_oid,
+                &mut w.vol_omap_root,
+                fs_kind,
+                make_inode_key(src_inode.ino),
+                src_inode.serialize(),
+            )?;
+            txn.fs_put(
+                w.apsb.root_tree_oid,
+                &mut w.vol_omap_root,
+                fs_kind,
+                make_inode_key(dst_ino),
+                dst_inode.serialize(),
+            )?;
+            txn.fs_put(
+                w.apsb.root_tree_oid,
+                &mut w.vol_omap_root,
+                fs_kind,
+                dst_drec_key,
+                dst_drec.serialize(),
+            )?;
+            txn.fs_put(
+                w.apsb.root_tree_oid,
+                &mut w.vol_omap_root,
+                fs_kind,
+                make_inode_key(parent),
+                parent_ino.serialize(),
+            )?;
+        }
+
+        st.commit_work(w)?;
+        Ok(dst_ino)
     }
 }
 
@@ -457,6 +601,405 @@ impl ApfsState {
         ApfsInode::parse(id, &val)
     }
 
+    fn get_dstream_refcnt(
+        &self,
+        vol_omap_root: u64,
+        fs_root_oid: u64,
+        xid: u64,
+        dstream_id: u64,
+    ) -> Result<Option<u32>> {
+        let key = make_dstream_id_key(dstream_id);
+        Ok(self
+            .fs_lookup_at(vol_omap_root, fs_root_oid, xid, &key)?
+            .and_then(|(_, v)| (v.len() >= 4).then(|| le_u32(&v, 0))))
+    }
+
+    fn find_phys_ext_covering(
+        &self,
+        extentref_root: u64,
+        target_paddr: u64,
+    ) -> Result<Option<(u64, u64, u64, u32)>> {
+        let bs = self.container.nx.block_size as u64;
+        let mut cur_paddr = extentref_root;
+        for _ in 0..16 {
+            let mut buf = vec![0u8; bs as usize];
+            read_exact_at(self.raw_dev.as_ref(), cur_paddr * bs, &mut buf)?;
+            let node = ApfsBTreeNode::parse(&buf, 0, 0)?;
+            if node.is_leaf() {
+                let mut best: Option<(u64, u64, u64, u32)> = None;
+                for (k, v) in &node.records {
+                    if key_type(k) != APFS_TYPE_EXTENT {
+                        continue;
+                    }
+                    let ep = key_obj_id(k);
+                    if ep <= target_paddr {
+                        let (blks, owner, refcnt) = parse_phys_ext_val(v)?;
+                        best = Some((ep, blks, owner, refcnt));
+                    } else {
+                        break;
+                    }
+                }
+                return Ok(best.filter(|&(ep, blks, _, _)| target_paddr < ep + blks));
+            }
+            if node.records.is_empty() {
+                return Ok(None);
+            }
+            let target_key = make_phys_ext_key(target_paddr);
+            let mut child_paddr = le_u64(&node.records[0].1, 0);
+            for (k, v) in &node.records {
+                if TreeKind::ExtentRef.cmp(k, &target_key) != Ordering::Greater {
+                    child_paddr = le_u64(v, 0);
+                } else {
+                    break;
+                }
+            }
+            cur_paddr = child_paddr;
+        }
+        Err(Error::Corrupt("APFS extentref B-tree depth exceeded".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn release_phys_range(
+        &self,
+        extentref_root: &mut u64,
+        apsb: &mut ApfsSuperblock,
+        txn: &mut CowTxn<'_>,
+        mut drop_paddr: u64,
+        mut drop_blks: u64,
+    ) -> Result<()> {
+        while drop_blks > 0 {
+            let Some((ext_paddr, ext_blks, owner, refcnt)) =
+                self.find_phys_ext_covering(*extentref_root, drop_paddr)?
+            else {
+                txn.sm.free_range(drop_paddr, drop_blks);
+                apsb.fs_alloc_count = apsb.fs_alloc_count.saturating_sub(drop_blks);
+                apsb.total_blocks_freed += drop_blks;
+                break;
+            };
+            let ext_end = ext_paddr + ext_blks;
+            let take = drop_blks.min(ext_end - drop_paddr);
+            let _ = txn.phys_delete(
+                extentref_root,
+                TreeKind::ExtentRef,
+                &make_phys_ext_key(ext_paddr),
+            )?;
+            if drop_paddr > ext_paddr {
+                txn.phys_put(
+                    extentref_root,
+                    TreeKind::ExtentRef,
+                    make_phys_ext_key(ext_paddr),
+                    serialize_phys_ext_val(drop_paddr - ext_paddr, owner, refcnt),
+                )?;
+            }
+            if drop_paddr + take < ext_end {
+                txn.phys_put(
+                    extentref_root,
+                    TreeKind::ExtentRef,
+                    make_phys_ext_key(drop_paddr + take),
+                    serialize_phys_ext_val(ext_end - (drop_paddr + take), owner, refcnt),
+                )?;
+            }
+            if refcnt > 1 {
+                txn.phys_put(
+                    extentref_root,
+                    TreeKind::ExtentRef,
+                    make_phys_ext_key(drop_paddr),
+                    serialize_phys_ext_val(take, owner, refcnt - 1),
+                )?;
+            } else {
+                txn.sm.free_range(drop_paddr, take);
+                apsb.fs_alloc_count = apsb.fs_alloc_count.saturating_sub(take);
+                apsb.total_blocks_freed += take;
+            }
+            drop_paddr += take;
+            drop_blks -= take;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unshare_cloned_dstream_if_needed(
+        &self,
+        vol_omap_root: &mut u64,
+        extentref_root: &mut u64,
+        apsb: &mut ApfsSuperblock,
+        xid: u64,
+        txn: &mut CowTxn<'_>,
+        inode: &mut ApfsInode,
+    ) -> Result<()> {
+        let old_id = inode.private_id;
+        let Some(refcnt) =
+            self.get_dstream_refcnt(*vol_omap_root, apsb.root_tree_oid, xid, old_id)?
+        else {
+            return Ok(());
+        };
+        if refcnt <= 1 {
+            return Ok(());
+        }
+        let fs_kind = self.fs_tree_kind();
+        let bs = self.container.nx.block_size as u64;
+        let new_id = if inode.ino != old_id
+            && self
+                .get_dstream_refcnt(*vol_omap_root, apsb.root_tree_oid, xid, inode.ino)?
+                .is_none()
+        {
+            inode.ino
+        } else {
+            let id = apsb.next_obj_id.max(APFS_MIN_USER_INO_NUM);
+            apsb.next_obj_id = id + 1;
+            id
+        };
+
+        txn.fs_put(
+            apsb.root_tree_oid,
+            vol_omap_root,
+            fs_kind,
+            make_dstream_id_key(old_id),
+            serialize_dstream_id_val(refcnt - 1),
+        )?;
+        txn.fs_put(
+            apsb.root_tree_oid,
+            vol_omap_root,
+            fs_kind,
+            make_dstream_id_key(new_id),
+            serialize_dstream_id_val(1),
+        )?;
+
+        let mut exts = Vec::new();
+        self.fs_scan_obj_type_at(
+            *vol_omap_root,
+            apsb.root_tree_oid,
+            xid,
+            old_id,
+            APFS_TYPE_FILE_EXTENT,
+            &mut exts,
+        )?;
+        for (k, v) in exts {
+            let ext = ApfsFileExtent::parse(&k, &v)?;
+            if ext.phys_block == 0 {
+                txn.fs_put(
+                    apsb.root_tree_oid,
+                    vol_omap_root,
+                    fs_kind,
+                    make_file_extent_key(new_id, ext.logical_addr),
+                    ext.serialize_val(),
+                )?;
+                continue;
+            }
+            let mut rem = ext.len_bytes / bs;
+            let mut cur_log = ext.logical_addr;
+            let mut cur_src_p = ext.phys_block;
+            while rem > 0 {
+                let mut try_cnt = rem;
+                let new_p = loop {
+                    match txn.sm.alloc_contiguous(try_cnt) {
+                        Ok(p) => break p,
+                        Err(Error::NoSpace) if try_cnt > 1 => {
+                            try_cnt = (try_cnt / 2).max(1);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                let mut buf = vec![0u8; (try_cnt * bs) as usize];
+                read_exact_at(self.raw_dev.as_ref(), cur_src_p * bs, &mut buf)?;
+                write_all_at(self.raw_dev.as_ref(), new_p * bs, &buf)?;
+                let new_ext = ApfsFileExtent {
+                    logical_addr: cur_log,
+                    len_bytes: try_cnt * bs,
+                    flags: 0,
+                    phys_block: new_p,
+                    crypto_id: 0,
+                };
+                txn.fs_put(
+                    apsb.root_tree_oid,
+                    vol_omap_root,
+                    fs_kind,
+                    make_file_extent_key(new_id, cur_log),
+                    new_ext.serialize_val(),
+                )?;
+                txn.phys_put(
+                    extentref_root,
+                    TreeKind::ExtentRef,
+                    make_phys_ext_key(new_p),
+                    serialize_phys_ext_val(try_cnt, new_id, 1),
+                )?;
+                apsb.fs_alloc_count += try_cnt;
+                apsb.total_blocks_alloced += try_cnt;
+                cur_log += try_cnt * bs;
+                cur_src_p += try_cnt;
+                rem -= try_cnt;
+            }
+        }
+        inode.private_id = new_id;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cow_overwrite_range(
+        &self,
+        vol_omap_root: &mut u64,
+        extentref_root: &mut u64,
+        apsb: &mut ApfsSuperblock,
+        xid: u64,
+        txn: &mut CowTxn<'_>,
+        dstream_id: u64,
+        off: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let bs = self.container.nx.block_size as u64;
+        let fs_kind = self.fs_tree_kind();
+        let end_off = off + data.len() as u64;
+        let win_start = (off / bs) * bs;
+        let win_end = end_off.div_ceil(bs) * bs;
+
+        let mut ext_recs = Vec::new();
+        self.fs_scan_obj_type_at(
+            *vol_omap_root,
+            apsb.root_tree_oid,
+            xid,
+            dstream_id,
+            APFS_TYPE_FILE_EXTENT,
+            &mut ext_recs,
+        )?;
+
+        for (k, v) in ext_recs {
+            let ext = ApfsFileExtent::parse(&k, &v)?;
+            let ext_end = ext.logical_addr + ext.len_bytes;
+            if ext_end <= win_start {
+                continue;
+            }
+            if ext.logical_addr >= win_end {
+                break;
+            }
+
+            let ov_win_start = win_start.max(ext.logical_addr);
+            let ov_win_end = win_end.min(ext_end);
+
+            // Blocks allocated inside this same transaction are not yet committed to any checkpoint.
+            if ext.phys_block != 0 && txn.is_txn_alloc(ext.phys_block) {
+                let d_start = off.max(ext.logical_addr);
+                let d_end = end_off.min(ext_end);
+                if d_end > d_start {
+                    let len = (d_end - d_start) as usize;
+                    let src_off = (d_start - off) as usize;
+                    let phys_off = ext.phys_block * bs + (d_start - ext.logical_addr);
+                    write_all_at(self.raw_dev.as_ref(), phys_off, &data[src_off..src_off + len])?;
+                }
+                continue;
+            }
+
+            // Committed or sparse extent: True-CoW the touched block window to fresh blocks.
+            let cow_blks = (ov_win_end - ov_win_start) / bs;
+            let mut blk_buf = vec![0u8; (cow_blks * bs) as usize];
+            if ext.phys_block != 0 {
+                let src_phys_off = ext.phys_block * bs + (ov_win_start - ext.logical_addr);
+                read_exact_at(self.raw_dev.as_ref(), src_phys_off, &mut blk_buf)?;
+            }
+            let d_start = off.max(ov_win_start);
+            let d_end = end_off.min(ov_win_end);
+            if d_end > d_start {
+                let dst_off = (d_start - ov_win_start) as usize;
+                let src_off = (d_start - off) as usize;
+                let len = (d_end - d_start) as usize;
+                blk_buf[dst_off..dst_off + len].copy_from_slice(&data[src_off..src_off + len]);
+            }
+
+            if ov_win_start > ext.logical_addr {
+                let left = ApfsFileExtent {
+                    logical_addr: ext.logical_addr,
+                    len_bytes: ov_win_start - ext.logical_addr,
+                    flags: ext.flags,
+                    phys_block: ext.phys_block,
+                    crypto_id: ext.crypto_id,
+                };
+                txn.fs_put(
+                    apsb.root_tree_oid,
+                    vol_omap_root,
+                    fs_kind,
+                    k.clone(),
+                    left.serialize_val(),
+                )?;
+            } else {
+                txn.fs_delete(apsb.root_tree_oid, vol_omap_root, fs_kind, &k)?;
+            }
+
+            if ov_win_end < ext_end {
+                let right_phys = if ext.phys_block == 0 {
+                    0
+                } else {
+                    ext.phys_block + (ov_win_end - ext.logical_addr) / bs
+                };
+                let right = ApfsFileExtent {
+                    logical_addr: ov_win_end,
+                    len_bytes: ext_end - ov_win_end,
+                    flags: ext.flags,
+                    phys_block: right_phys,
+                    crypto_id: ext.crypto_id,
+                };
+                txn.fs_put(
+                    apsb.root_tree_oid,
+                    vol_omap_root,
+                    fs_kind,
+                    make_file_extent_key(dstream_id, ov_win_end),
+                    right.serialize_val(),
+                )?;
+            }
+
+            let mut rem = cow_blks;
+            let mut cur_log = ov_win_start;
+            let mut buf_off = 0usize;
+            while rem > 0 {
+                let mut try_cnt = rem;
+                let new_p = loop {
+                    match txn.sm.alloc_contiguous(try_cnt) {
+                        Ok(p) => break p,
+                        Err(Error::NoSpace) if try_cnt > 1 => {
+                            try_cnt = (try_cnt / 2).max(1);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                let byte_len = (try_cnt * bs) as usize;
+                write_all_at(
+                    self.raw_dev.as_ref(),
+                    new_p * bs,
+                    &blk_buf[buf_off..buf_off + byte_len],
+                )?;
+                let new_ext = ApfsFileExtent {
+                    logical_addr: cur_log,
+                    len_bytes: try_cnt * bs,
+                    flags: 0,
+                    phys_block: new_p,
+                    crypto_id: 0,
+                };
+                txn.fs_put(
+                    apsb.root_tree_oid,
+                    vol_omap_root,
+                    fs_kind,
+                    make_file_extent_key(dstream_id, cur_log),
+                    new_ext.serialize_val(),
+                )?;
+                txn.phys_put(
+                    extentref_root,
+                    TreeKind::ExtentRef,
+                    make_phys_ext_key(new_p),
+                    serialize_phys_ext_val(try_cnt, dstream_id, 1),
+                )?;
+                apsb.fs_alloc_count += try_cnt;
+                apsb.total_blocks_alloced += try_cnt;
+                cur_log += try_cnt * bs;
+                buf_off += byte_len;
+                rem -= try_cnt;
+            }
+
+            if ext.phys_block != 0 {
+                let old_drop_p = ext.phys_block + (ov_win_start - ext.logical_addr) / bs;
+                self.release_phys_range(extentref_root, apsb, txn, old_drop_p, cow_blks)?;
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn adjust_file_allocation(
         &self,
@@ -551,14 +1094,13 @@ impl ApfsState {
                     txn.fs_delete(apsb.root_tree_oid, vol_omap_root, fs_kind, &k)?;
                     if ext.phys_block != 0 {
                         let blks = ext.len_bytes / bs;
-                        txn.phys_delete(
+                        self.release_phys_range(
                             extentref_root,
-                            TreeKind::ExtentRef,
-                            &make_phys_ext_key(ext.phys_block),
+                            apsb,
+                            txn,
+                            ext.phys_block,
+                            blks,
                         )?;
-                        txn.sm.free_range(ext.phys_block, blks);
-                        apsb.fs_alloc_count = apsb.fs_alloc_count.saturating_sub(blks);
-                        apsb.total_blocks_freed += blks;
                     }
                 } else if ext_end > want_alloced {
                     let keep_bytes = want_alloced - ext.logical_addr;
@@ -579,15 +1121,13 @@ impl ApfsState {
                         trimmed.serialize_val(),
                     )?;
                     if ext.phys_block != 0 {
-                        txn.phys_put(
+                        self.release_phys_range(
                             extentref_root,
-                            TreeKind::ExtentRef,
-                            make_phys_ext_key(ext.phys_block),
-                            serialize_phys_ext_val(keep_blks, dstream_id, 1),
+                            apsb,
+                            txn,
+                            ext.phys_block + keep_blks,
+                            drop_blks,
                         )?;
-                        txn.sm.free_range(ext.phys_block + keep_blks, drop_blks);
-                        apsb.fs_alloc_count = apsb.fs_alloc_count.saturating_sub(drop_blks);
-                        apsb.total_blocks_freed += drop_blks;
                     }
                 }
             }
@@ -602,27 +1142,19 @@ impl ApfsState {
         }
 
         if new_size < old_size && new_size < want_alloced {
-            // Zero tail bytes in the last retained block so future grows read zeros
+            // Zero tail bytes in the last retained block via CoW so future grows read zeros without touching prior checkpoints.
             let tail_len = (want_alloced - new_size) as usize;
-            let mut exts = Vec::new();
-            self.fs_scan_obj_type_at(
-                *vol_omap_root,
-                apsb.root_tree_oid,
+            let zeros = vec![0u8; tail_len];
+            self.cow_overwrite_range(
+                vol_omap_root,
+                extentref_root,
+                apsb,
                 xid,
+                txn,
                 dstream_id,
-                APFS_TYPE_FILE_EXTENT,
-                &mut exts,
+                new_size,
+                &zeros,
             )?;
-            for (k, v) in exts {
-                let ext = ApfsFileExtent::parse(&k, &v)?;
-                let ext_end = ext.logical_addr + ext.len_bytes;
-                if new_size >= ext.logical_addr && new_size < ext_end && ext.phys_block != 0 {
-                    let phys_off = ext.phys_block * bs + (new_size - ext.logical_addr);
-                    let zeros = vec![0u8; tail_len];
-                    write_all_at(self.raw_dev.as_ref(), phys_off, &zeros)?;
-                    break;
-                }
-            }
         }
 
         if want_alloced == 0 && new_size == 0 {
@@ -677,36 +1209,48 @@ impl ApfsState {
             }
             NodeKind::File => {
                 let dstream_id = target.private_id;
-                let mut exts = Vec::new();
-                self.fs_scan_obj_type_at(
-                    *vol_omap_root,
-                    apsb.root_tree_oid,
-                    xid,
-                    dstream_id,
-                    APFS_TYPE_FILE_EXTENT,
-                    &mut exts,
-                )?;
-                for (k, v) in exts {
-                    let ext = ApfsFileExtent::parse(&k, &v)?;
-                    txn.fs_delete(apsb.root_tree_oid, vol_omap_root, fs_kind, &k)?;
-                    if ext.phys_block != 0 {
-                        let blks = ext.len_bytes / bs;
-                        txn.phys_delete(
-                            extentref_root,
-                            TreeKind::ExtentRef,
-                            &make_phys_ext_key(ext.phys_block),
-                        )?;
-                        txn.sm.free_range(ext.phys_block, blks);
-                        apsb.fs_alloc_count = apsb.fs_alloc_count.saturating_sub(blks);
-                        apsb.total_blocks_freed += blks;
+                let refcnt = self
+                    .get_dstream_refcnt(*vol_omap_root, apsb.root_tree_oid, xid, dstream_id)?
+                    .unwrap_or(1);
+                if refcnt > 1 {
+                    txn.fs_put(
+                        apsb.root_tree_oid,
+                        vol_omap_root,
+                        fs_kind,
+                        make_dstream_id_key(dstream_id),
+                        serialize_dstream_id_val(refcnt - 1),
+                    )?;
+                } else {
+                    let mut exts = Vec::new();
+                    self.fs_scan_obj_type_at(
+                        *vol_omap_root,
+                        apsb.root_tree_oid,
+                        xid,
+                        dstream_id,
+                        APFS_TYPE_FILE_EXTENT,
+                        &mut exts,
+                    )?;
+                    for (k, v) in exts {
+                        let ext = ApfsFileExtent::parse(&k, &v)?;
+                        txn.fs_delete(apsb.root_tree_oid, vol_omap_root, fs_kind, &k)?;
+                        if ext.phys_block != 0 {
+                            let blks = ext.len_bytes / bs;
+                            self.release_phys_range(
+                                extentref_root,
+                                apsb,
+                                txn,
+                                ext.phys_block,
+                                blks,
+                            )?;
+                        }
                     }
+                    let _ = txn.fs_delete(
+                        apsb.root_tree_oid,
+                        vol_omap_root,
+                        fs_kind,
+                        &make_dstream_id_key(dstream_id),
+                    )?;
                 }
-                let _ = txn.fs_delete(
-                    apsb.root_tree_oid,
-                    vol_omap_root,
-                    fs_kind,
-                    &make_dstream_id_key(dstream_id),
-                )?;
                 apsb.num_files = apsb.num_files.saturating_sub(1);
             }
             NodeKind::Symlink => {
@@ -915,9 +1459,9 @@ impl ApfsState {
             )));
         }
 
-        // Step 2: Commit spaceman bitmaps/CIBs/CABs in place, copy all ephemeral objects to data ring,
-        // write checkpoint_map(s) + new NXSB into descriptor ring, and flush.
-        let updated_sm_bytes = w.spaceman.commit_in_place(dev, xid)?;
+        // Step 2: True-CoW commit spaceman bitmaps/CIBs/CABs into Internal Pool,
+        // copy ephemeral objects to data ring, write checkpoint_map(s) to descriptor ring, and flush BEFORE NXSB.
+        let updated_sm_bytes = w.spaceman.commit_cow(dev, xid)?;
 
         // Prepare ephemeral payloads BEFORE overwriting any data ring blocks (in case data ring wraps!)
         let old_nx = &self.container.nx;
@@ -937,19 +1481,36 @@ impl ApfsState {
         }
 
         let data_ring_len = old_nx.data_ring_len();
+        let total_data_blocks: u32 = prepared_ephemerals
+            .iter()
+            .map(|(_, b)| (b.len() / bs) as u32)
+            .sum();
+        if total_data_blocks + old_nx.xp_data_len > data_ring_len {
+            return Err(Error::NoSpace);
+        }
+
+        let max_per_map = (bs - 0x28) / 40;
+        let map_blocks = if prepared_ephemerals.is_empty() {
+            1
+        } else {
+            prepared_ephemerals.len().div_ceil(max_per_map) as u32
+        };
+        let desc_ring_len = old_nx.desc_ring_len();
+        let new_desc_len = map_blocks + 1;
+        if new_desc_len + old_nx.xp_desc_len > desc_ring_len {
+            return Err(Error::NoSpace);
+        }
+
         let new_data_index = old_nx.xp_data_next % data_ring_len;
         let mut cur_data_slot = new_data_index;
-        let mut total_data_blocks = 0u32;
         let mut new_eph_order = Vec::with_capacity(prepared_ephemerals.len());
         let mut new_eph_map = std::collections::HashMap::new();
 
         for (mut m, bytes) in prepared_ephemerals {
-            let obj_blks = (bytes.len() / bs) as u32;
             let (first_paddr, next_slot) =
                 write_data_ring_object(dev, old_nx, cur_data_slot, &bytes)?;
             m.paddr = first_paddr;
             cur_data_slot = next_slot;
-            total_data_blocks += obj_blks;
             new_eph_map.insert(m.oid, m.clone());
             new_eph_order.push(m);
         }
@@ -957,16 +1518,12 @@ impl ApfsState {
         let new_data_next = cur_data_slot;
 
         // Build checkpoint_map_phys block(s)
-        let max_per_map = (bs - 0x28) / 40;
         let map_chunks: Vec<&[EphemeralMapping]> = if new_eph_order.is_empty() {
             vec![&[]]
         } else {
             new_eph_order.chunks(max_per_map).collect()
         };
-        let map_blocks = map_chunks.len() as u32;
-        let desc_ring_len = old_nx.desc_ring_len();
         let new_desc_index = old_nx.xp_desc_next % desc_ring_len;
-        let new_desc_len = map_blocks + 1;
         let new_desc_next = (new_desc_index + new_desc_len) % desc_ring_len;
 
         for (mi, chunk) in map_chunks.iter().enumerate() {
@@ -1000,6 +1557,15 @@ impl ApfsState {
             }
             stamp_checksum(&mut cpm_buf);
             write_all_at(dev, paddr * bs as u64, &cpm_buf)?;
+        }
+
+        // Flush barrier BEFORE writing new NXSB into descriptor ring so old checkpoint cannot see partial CoW spaceman.
+        dev.flush()?;
+        if self.crash_point == Some(CrashPoint::AfterSpacemanBeforeCheckpoint) {
+            self.poisoned = true;
+            return Err(Error::Io(io::Error::other(
+                "simulated crash: AfterSpacemanBeforeCheckpoint",
+            )));
         }
 
         // Build new NXSB
@@ -1354,6 +1920,14 @@ impl Filesystem for ApfsFs {
                 &mut w.next_oid,
                 &mut w.spaceman,
             );
+            st.unshare_cloned_dstream_if_needed(
+                &mut w.vol_omap_root,
+                &mut w.extentref_root,
+                &mut w.apsb,
+                w.xid,
+                &mut txn,
+                &mut inode,
+            )?;
             st.adjust_file_allocation(
                 &mut w.vol_omap_root,
                 &mut w.extentref_root,
@@ -1363,42 +1937,16 @@ impl Filesystem for ApfsFs {
                 &mut inode,
                 new_size,
             )?;
-
-            let mut ext_recs = Vec::new();
-            st.fs_scan_obj_type_at(
-                w.vol_omap_root,
-                w.apsb.root_tree_oid,
+            st.cow_overwrite_range(
+                &mut w.vol_omap_root,
+                &mut w.extentref_root,
+                &mut w.apsb,
                 w.xid,
+                &mut txn,
                 inode.private_id,
-                APFS_TYPE_FILE_EXTENT,
-                &mut ext_recs,
+                off,
+                data,
             )?;
-            let bs_u64 = bs as u64;
-            for (k, v) in ext_recs {
-                let ext = ApfsFileExtent::parse(&k, &v)?;
-                let ext_end = ext.logical_addr + ext.len_bytes;
-                if ext_end <= off {
-                    continue;
-                }
-                if ext.logical_addr >= end_off {
-                    break;
-                }
-                if ext.phys_block == 0 {
-                    return Err(Error::Unsupported(
-                        "writing into APFS sparse hole is not supported".into(),
-                    ));
-                }
-                let ov_start = off.max(ext.logical_addr);
-                let ov_end = end_off.min(ext_end);
-                let len = (ov_end - ov_start) as usize;
-                let src_off = (ov_start - off) as usize;
-                let phys_off = ext.phys_block * bs_u64 + (ov_start - ext.logical_addr);
-                write_all_at(
-                    st.raw_dev.as_ref(),
-                    phys_off,
-                    &data[src_off..src_off + len],
-                )?;
-            }
 
             if let Some(ref mut ds) = inode.dstream {
                 ds.size = new_size;
@@ -1445,6 +1993,14 @@ impl Filesystem for ApfsFs {
                 &mut w.next_oid,
                 &mut w.spaceman,
             );
+            st.unshare_cloned_dstream_if_needed(
+                &mut w.vol_omap_root,
+                &mut w.extentref_root,
+                &mut w.apsb,
+                w.xid,
+                &mut txn,
+                &mut inode,
+            )?;
             st.adjust_file_allocation(
                 &mut w.vol_omap_root,
                 &mut w.extentref_root,
@@ -1709,6 +2265,14 @@ impl Filesystem for ApfsFs {
         st.commit_work(w)
     }
 
+    fn is_disconnected(&self) -> bool {
+        self.state.read().unwrap().raw_dev.is_disconnected()
+    }
+
+    fn check_online(&self) -> Result<()> {
+        self.state.read().unwrap().raw_dev.check_online()
+    }
+
     fn flush(&self) -> Result<()> {
         let st = self.state.read().unwrap();
         if st.poisoned || st.read_only {
@@ -1720,6 +2284,187 @@ impl Filesystem for ApfsFs {
     fn unmount(&self) -> Result<()> {
         self.flush()
     }
+}
+
+/// Inspect an entire APFS container for Time Machine, snapshots, active reaper, or pending free queues.
+/// Returns `Some(reason)` when the whole container MUST stay strictly Read-Only.
+pub fn check_apfs_container_protection(dev: &dyn BlockDevice) -> Option<String> {
+    let container = load_latest_container(dev).ok()?;
+    if container.nx.is_fusion() {
+        return Some("APFS Fusion container is read-only".into());
+    }
+    let container_omap =
+        read_omap_phys(dev, container.nx.block_size, container.nx.omap_oid).ok()?;
+    let spaceman = container
+        .ephemeral_map
+        .get(&container.nx.spaceman_oid)
+        .and_then(|m| Spaceman::load(dev, &container.nx, m).ok());
+    inspect_container_protection(dev, &container, &container_omap, spaceman.as_ref())
+}
+
+fn inspect_container_protection(
+    dev: &dyn BlockDevice,
+    container: &LoadedContainer,
+    container_omap: &OmapPhys,
+    spaceman: Option<&Spaceman>,
+) -> Option<String> {
+    if container_omap.snap_count > 0 || container_omap.most_recent_snap != 0 {
+        return Some("APFS container OMAP tracks active snapshots".into());
+    }
+    if let Some(reaper_map) = container.ephemeral_map.get(&container.nx.reaper_oid)
+        && let Ok(reaper_raw) = read_ephemeral_object(dev, &container.nx, reaper_map)
+        && reaper_raw.len() >= 0x48
+    {
+        let nr_head = le_u64(&reaper_raw, 0x30);
+        let nr_rlcount = le_u32(&reaper_raw, 0x44);
+        if nr_rlcount > 0 || nr_head != 0 {
+            return Some("APFS container reaper has pending snapshot/object cleanup".into());
+        }
+    }
+    if let Some(sm) = spaceman
+        && sm.has_pending_free_queues()
+    {
+        return Some("APFS spaceman has pending free-space queues (snapshot/reap active)".into());
+    }
+
+    let bs = container.nx.block_size;
+    let xid = container.nx.header.xid;
+    for &fs_oid in &container.nx.fs_oids {
+        let Ok(Some(entry)) = omap_lookup(dev, bs, container_omap.tree_oid, fs_oid, xid) else {
+            continue;
+        };
+        let Ok(sb) = read_apsb(dev, bs, entry.paddr) else {
+            continue;
+        };
+        if sb.is_backup_role() {
+            return Some(format!(
+                "Time Machine backup volume '{}' present in APFS container",
+                sb.volname
+            ));
+        }
+        if sb.num_snapshots > 0
+            || sb.root_to_xid != 0
+            || sb.snap_meta_ext_oid != 0
+            || (sb.incompat_features & APFS_INCOMPAT_DATALESS_SNAPS) != 0
+        {
+            return Some(format!(
+                "APFS snapshots present on volume '{}' in container",
+                sb.volname
+            ));
+        }
+        if !sb.is_encrypted()
+            && let Ok(v_omap) = read_omap_phys(dev, bs, sb.omap_oid)
+        {
+            if v_omap.snap_count > 0 || v_omap.most_recent_snap != 0 {
+                return Some(format!(
+                    "APFS OMAP snapshots present on volume '{}'",
+                    sb.volname
+                ));
+            }
+            if v_omap.snapshot_tree_oid != 0 {
+                let mut buf = vec![0u8; bs as usize];
+                if read_exact_at(dev, v_omap.snapshot_tree_oid * bs as u64, &mut buf).is_ok()
+                    && let Ok(n) = ApfsBTreeNode::parse(&buf, 0, 0)
+                    && (n.info.is_some_and(|i| i.bt_key_count > 0) || !n.records.is_empty())
+                {
+                    return Some(format!(
+                        "APFS OMAP snapshot tree non-empty on volume '{}'",
+                        sb.volname
+                    ));
+                }
+            }
+            if sb.snap_meta_tree_oid != 0
+                && let Ok(n) =
+                    read_fs_node_raw(dev, dev, bs, v_omap.tree_oid, sb.snap_meta_tree_oid, xid)
+                && (n.info.is_some_and(|i| i.bt_key_count > 0) || !n.records.is_empty())
+            {
+                return Some(format!(
+                    "APFS snapshot metadata tree non-empty on volume '{}'",
+                    sb.volname
+                ));
+            }
+            if has_timemachine_root_markers(dev, bs, v_omap.tree_oid, sb.root_tree_oid, xid, &sb) {
+                return Some(format!(
+                    "Time Machine backup store detected on volume '{}'",
+                    sb.volname
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn has_timemachine_root_markers(
+    dev: &dyn BlockDevice,
+    bs: u32,
+    vol_omap_root: u64,
+    fs_root_oid: u64,
+    xid: u64,
+    sb: &ApfsSuperblock,
+) -> bool {
+    let hashed = sb.is_normalization_insensitive();
+    let ci = sb.is_case_insensitive();
+    let ni = hashed;
+    let tm_xattr = make_xattr_key(APFS_ROOT_DIR_INO_NUM, "com.apple.timemachine.supported");
+    if fs_lookup_raw_with(dev, bs, vol_omap_root, fs_root_oid, xid, &tm_xattr, hashed, ci, ni)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    for marker in [".timemachine", "Backups.backupdb", "backup_manifest.plist"] {
+        let dk = make_drec_key(APFS_ROOT_DIR_INO_NUM, marker, hashed, ci);
+        if fs_lookup_raw_with(dev, bs, vol_omap_root, fs_root_oid, xid, &dk, hashed, ci, ni)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fs_lookup_raw_with(
+    dev: &dyn BlockDevice,
+    bs: u32,
+    vol_omap_root: u64,
+    fs_root_oid: u64,
+    max_xid: u64,
+    target_key: &[u8],
+    hashed: bool,
+    ci: bool,
+    ni: bool,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let mut cur_oid = fs_root_oid;
+    for _ in 0..16 {
+        let node = read_fs_node_raw(dev, dev, bs, vol_omap_root, cur_oid, max_xid)?;
+        if node.is_leaf() {
+            for (k, v) in node.records {
+                match compare_fs_keys_with_mode(&k, target_key, hashed, ci, ni) {
+                    Ordering::Equal => return Ok(Some((k, v))),
+                    Ordering::Greater => break,
+                    Ordering::Less => {}
+                }
+            }
+            return Ok(None);
+        }
+        if node.records.is_empty() {
+            return Ok(None);
+        }
+        let mut child_oid = le_u64(&node.records[0].1, 0);
+        for (k, v) in &node.records {
+            if compare_fs_keys_with_mode(k, target_key, hashed, ci, ni) != Ordering::Greater {
+                child_oid = le_u64(v, 0);
+            } else {
+                break;
+            }
+        }
+        cur_oid = child_oid;
+    }
+    Ok(None)
 }
 
 fn read_omap_phys_any(

@@ -34,6 +34,7 @@ const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101u32 as i32;
 const STATUS_FILE_CORRUPT_ERROR: i32 = 0xC000_0102u32 as i32;
 const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103u32 as i32;
 const STATUS_IO_DEVICE_ERROR: i32 = 0xC000_0185u32 as i32;
+const STATUS_DEVICE_NOT_CONNECTED: i32 = 0xC000_009Du32 as i32;
 const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 
 const EPOCH_DIFF_100NS: i128 = 116_444_736_000_000_000;
@@ -250,6 +251,9 @@ impl FileSystemContext for CrossDiskContext {
         };
         let node_id = self.fs.create(parent_id, &leaf, kind).map_err(map_err)?;
         self.invalidate_cache();
+        if is_dir && !self.read_only && !self.fs.is_disconnected() {
+            let _ = self.fs.flush();
+        }
         let attr = self.fs.getattr(node_id).map_err(map_err)?;
         self.fill_file_info(&attr, file_info.as_mut());
         Ok(CrossDiskFileContext {
@@ -274,6 +278,9 @@ impl FileSystemContext for CrossDiskContext {
                 let _ = self.fs.remove(parent_id, &name);
                 self.invalidate_cache();
             }
+        }
+        if !self.read_only && !self.fs.is_disconnected() {
+            let _ = self.fs.flush();
         }
     }
 
@@ -390,6 +397,9 @@ impl FileSystemContext for CrossDiskContext {
         *context.name.lock().unwrap() = dst_leaf;
         *context.path.lock().unwrap() = dst_norm;
         self.invalidate_cache();
+        if !self.read_only && !self.fs.is_disconnected() {
+            let _ = self.fs.flush();
+        }
         Ok(())
     }
 
@@ -413,6 +423,9 @@ impl FileSystemContext for CrossDiskContext {
             btime_ns: filetime_to_unix_ns(creation_time),
         };
         self.fs.set_times(context.node_id, times).map_err(map_err)?;
+        if !self.read_only && !self.fs.is_disconnected() {
+            let _ = self.fs.flush();
+        }
         let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
         self.fill_file_info(&attr, file_info);
         Ok(())
@@ -585,6 +598,7 @@ fn map_err(e: Error) -> FspError {
         Error::InvalidName => STATUS_OBJECT_NAME_INVALID,
         Error::Unsupported(_) | Error::Crypto(_) => STATUS_ACCESS_DENIED,
         Error::Io(_) => STATUS_IO_DEVICE_ERROR,
+        Error::DeviceDisconnected => STATUS_DEVICE_NOT_CONNECTED,
     };
     FspError::NTSTATUS(status)
 }

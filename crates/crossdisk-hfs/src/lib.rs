@@ -7,4 +7,5 @@ pub mod mkfs;
 pub mod types;
 
 pub use fs::HfsFs;
+pub use journal::HfsCrashPoint;
 pub use mkfs::format_hfs;

@@ -9,4 +9,4 @@ pub mod omap;
 pub mod spaceman;
 pub mod volume;
 
-pub use fs::{ApfsFs, CrashPoint};
+pub use fs::{ApfsFs, CrashPoint, check_apfs_container_protection};

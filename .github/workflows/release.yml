@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Release Windows x64 (${{ github.ref_name }})
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure LIBCLANG_PATH for bindgen
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\LLVM\bin",
+            "${env:ProgramFiles(x86)}\LLVM\bin"
+          )
+          $llvmBin = $candidates | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+          if (-not $llvmBin) {
+            choco install llvm --no-progress -y
+            $llvmBin = $candidates | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+          }
+          if (-not $llvmBin) {
+            throw "libclang.dll not found after checking LLVM locations"
+          }
+          Write-Host "Using LIBCLANG_PATH=$llvmBin"
+          "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run unit & core tests
+        env:
+          CROSSDISK_SKIP_EXTERNAL: "1"
+        run: cargo test --workspace --locked
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Smoke test & package release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:GITHUB_REF_NAME
+
+          .\target\release\crossdisk.exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "crossdisk.exe --help failed with exit code $LASTEXITCODE"
+          }
+
+          New-Item -ItemType Directory -Force release_pkg | Out-Null
+          New-Item -ItemType Directory -Force release_assets | Out-Null
+
+          Copy-Item -Force .\target\release\CrossDiskRS.exe release_pkg\CrossDiskRS.exe
+          Copy-Item -Force .\target\release\crossdisk.exe release_pkg\crossdisk.exe
+          Copy-Item -Force .\README.md release_pkg\README.md
+          Copy-Item -Force .\LICENSE release_pkg\LICENSE
+
+          Copy-Item -Force .\target\release\CrossDiskRS.exe release_assets\CrossDiskRS.exe
+          Copy-Item -Force .\target\release\crossdisk.exe release_assets\crossdisk.exe
+
+          $zipName = "CrossDiskRS-$tag-windows-x64.zip"
+          Compress-Archive -Path release_pkg\* -DestinationPath "release_assets\$zipName" -Force
+
+          $hashLines = @()
+          foreach ($file in @("CrossDiskRS.exe", "crossdisk.exe", $zipName)) {
+            $hash = (Get-FileHash -Path "release_assets\$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashLines += "$hash  $file"
+          }
+          [System.IO.File]::WriteAllLines(
+            (Join-Path $PWD "release_assets\SHA256SUMS.txt"),
+            $hashLines,
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+
+          Get-Content release_assets\SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release_assets/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

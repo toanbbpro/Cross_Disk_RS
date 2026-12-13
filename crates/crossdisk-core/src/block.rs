@@ -15,6 +15,16 @@ pub trait BlockDevice: Send + Sync {
     }
     fn sector_size(&self) -> u32;
     fn is_read_only(&self) -> bool;
+    fn is_disconnected(&self) -> bool {
+        false
+    }
+    fn check_online(&self) -> Result<()> {
+        if self.is_disconnected() {
+            Err(Error::DeviceDisconnected)
+        } else {
+            Ok(())
+        }
+    }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize> {
         Err(Error::ReadOnly)
@@ -257,10 +267,15 @@ pub struct FileBlockDevice {
 
 impl FileBlockDevice {
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(path.as_ref())?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(writable);
+        #[cfg(windows)]
+        if writable {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+            opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+        let file = opts.open(path.as_ref())?;
         let len = file.metadata()?.len();
         Ok(Self {
             file,
@@ -364,6 +379,14 @@ impl BlockDevice for PartitionSlice {
         self.read_only
     }
 
+    fn is_disconnected(&self) -> bool {
+        self.inner.is_disconnected()
+    }
+
+    fn check_online(&self) -> Result<()> {
+        self.inner.check_online()
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);
@@ -444,6 +467,14 @@ impl BlockDevice for CachedDevice {
         self.inner.is_read_only()
     }
 
+    fn is_disconnected(&self) -> bool {
+        self.inner.is_disconnected()
+    }
+
+    fn check_online(&self) -> Result<()> {
+        self.inner.check_online()
+    }
+
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
         let total = self.inner.len();
         if offset >= total || buf.is_empty() {
@@ -477,16 +508,15 @@ impl BlockDevice for CachedDevice {
         if buf.is_empty() {
             return Ok(0);
         }
-        let written = self.inner.write_at(offset, buf)?;
-        if written > 0 {
-            let first_chunk = offset / self.chunk_size as u64;
-            let last_chunk = (offset + written as u64 - 1) / self.chunk_size as u64;
-            let mut cache = self.cache.lock().unwrap();
-            for c in first_chunk..=last_chunk {
-                cache.pop(&c);
-            }
+        let first_chunk = offset / self.chunk_size as u64;
+        let last_chunk = (offset + buf.len() as u64 - 1) / self.chunk_size as u64;
+        let res = self.inner.write_at(offset, buf);
+        // Evict overlapping cache chunks unconditionally even on error so partial writes cannot stay stale.
+        let mut cache = self.cache.lock().unwrap();
+        for c in first_chunk..=last_chunk {
+            cache.pop(&c);
         }
-        Ok(written)
+        res
     }
 
     fn flush(&self) -> Result<()> {
@@ -590,5 +620,101 @@ mod tests {
         cached.write_at(100, b"NEW_DATA").unwrap();
         cached.read_at(100, &mut buf).unwrap();
         assert_eq!(&buf, b"NEW_DATA");
+    }
+
+    #[test]
+    fn cached_device_invalidates_even_on_failed_write() {
+        struct FailAfterPartial {
+            inner: MemBlockDevice,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        impl BlockDevice for FailAfterPartial {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+            fn sector_size(&self) -> u32 {
+                self.inner.sector_size()
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn is_disconnected(&self) -> bool {
+                self.fail.load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+                let _ = self.inner.write_at(offset, &buf[..buf.len().min(4)]);
+                self.fail.store(true, std::sync::atomic::Ordering::Release);
+                Err(Error::DeviceDisconnected)
+            }
+        }
+
+        let dev = Arc::new(FailAfterPartial {
+            inner: MemBlockDevice::new(128 * 1024, 512, false),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        dev.inner.write_at(100, b"OLD_DATA").unwrap();
+        let cached = CachedDevice::new(dev.clone(), 8);
+
+        let mut buf = [0u8; 8];
+        cached.read_at(100, &mut buf).unwrap();
+        assert_eq!(&buf, b"OLD_DATA");
+
+        assert!(matches!(
+            cached.write_at(100, b"NEW_DATA"),
+            Err(Error::DeviceDisconnected)
+        ));
+        assert!(cached.is_disconnected());
+        assert!(matches!(cached.check_online(), Err(Error::DeviceDisconnected)));
+
+        // Cache was evicted so reading sees the underlying partially written bytes, not stale OLD_DATA.
+        cached.read_at(100, &mut buf).unwrap();
+        assert_eq!(&buf[..4], b"NEW_");
+    }
+
+    #[test]
+    fn disconnect_device_blocks_subsequent_io() {
+        struct UnplugMem {
+            inner: MemBlockDevice,
+            disconnected: std::sync::atomic::AtomicBool,
+        }
+        impl BlockDevice for UnplugMem {
+            fn len(&self) -> u64 {
+                self.inner.len()
+            }
+            fn sector_size(&self) -> u32 {
+                self.inner.sector_size()
+            }
+            fn is_read_only(&self) -> bool {
+                false
+            }
+            fn is_disconnected(&self) -> bool {
+                self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+                self.check_online()?;
+                self.inner.read_at(offset, buf)
+            }
+            fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize> {
+                self.check_online()?;
+                self.inner.write_at(offset, buf)
+            }
+            fn flush(&self) -> Result<()> {
+                self.check_online()
+            }
+        }
+
+        let dev = UnplugMem {
+            inner: MemBlockDevice::new(4096, 512, false),
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+        };
+        dev.write_at(0, b"OK").unwrap();
+        dev.disconnected.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(dev.write_at(0, b"NO"), Err(Error::DeviceDisconnected)));
+        assert!(matches!(dev.flush(), Err(Error::DeviceDisconnected)));
+        let mut buf = [0u8; 2];
+        assert!(matches!(dev.read_at(0, &mut buf), Err(Error::DeviceDisconnected)));
     }
 }

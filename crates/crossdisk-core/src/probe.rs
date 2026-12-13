@@ -31,6 +31,8 @@ pub struct ProbeInfo {
     pub label: Option<String>,
     pub dirty_journal: bool,
     pub encrypted: bool,
+    pub read_only_protected: bool,
+    pub unjournaled: bool,
     pub notes: String,
 }
 
@@ -61,6 +63,8 @@ pub fn probe_detailed(dev: &dyn BlockDevice) -> ProbeInfo {
             label: None,
             dirty_journal: false,
             encrypted,
+            read_only_protected: false,
+            unjournaled: false,
             notes: if encrypted {
                 "APFS container (keylocker present)".into()
             } else {
@@ -87,8 +91,12 @@ pub fn probe_detailed(dev: &dyn BlockDevice) -> ProbeInfo {
                 label: None,
                 dirty_journal,
                 encrypted: false,
+                read_only_protected: false,
+                unjournaled: !journaled,
                 notes: if dirty_journal {
                     "HFS+ journaled (unclean unmount)".into()
+                } else if !journaled {
+                    format!("{} volume (unjournaled)", kind.as_str())
                 } else {
                     format!("{} volume", kind.as_str())
                 },
@@ -126,8 +134,12 @@ pub fn probe_detailed(dev: &dyn BlockDevice) -> ProbeInfo {
                 label,
                 dirty_journal: needs_recover,
                 encrypted: (incompat & 0x10000) != 0,
+                read_only_protected: false,
+                unjournaled: !has_journal,
                 notes: if needs_recover {
                     format!("{} (JBD2 recovery needed)", kind.as_str())
+                } else if !has_journal {
+                    format!("{} (unjournaled)", kind.as_str())
                 } else {
                     kind.as_str().into()
                 },
@@ -140,6 +152,8 @@ pub fn probe_detailed(dev: &dyn BlockDevice) -> ProbeInfo {
         label: None,
         dirty_journal: false,
         encrypted: false,
+        read_only_protected: false,
+        unjournaled: false,
         notes: "Unrecognized filesystem".into(),
     }
 }

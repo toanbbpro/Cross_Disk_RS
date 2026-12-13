@@ -10,7 +10,10 @@ use crossdisk_core::{
     BlockDevice, CachedDevice, FileBlockDevice, FsKind, OpenOptions, PartitionScheme,
     PartitionSlice, WindowsDiskDevice, list_physical_disks, parse_partitions, probe_detailed,
 };
-use crossdisk_winfsp::{MountHandle, WINFSP_MISSING_MSG, init_winfsp, is_process_elevated, mount, open_filesystem};
+use crossdisk_winfsp::{
+    MountHandle, WINFSP_MISSING_MSG, check_apfs_container_protection, init_winfsp,
+    is_process_elevated, mount, open_filesystem,
+};
 use eframe::egui;
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -53,6 +56,8 @@ struct DiscoveredTarget {
     vol_label: String,
     dirty_journal: bool,
     encrypted: bool,
+    read_only_protected: bool,
+    unjournaled: bool,
     notes: String,
 }
 
@@ -81,6 +86,7 @@ struct CrossDiskApp {
     selected_drive: String,
     mount_rw: bool,
     experimental_apfs_rw: bool,
+    allow_unjournaled_rw: bool,
     active_mounts: Vec<ActiveMount>,
     password_modal: Option<PasswordModal>,
     logs: Vec<String>,
@@ -102,6 +108,7 @@ impl CrossDiskApp {
             selected_drive,
             mount_rw: true,
             experimental_apfs_rw: false,
+            allow_unjournaled_rw: false,
             active_mounts: Vec::new(),
             password_modal: None,
             logs: Vec::new(),
@@ -180,7 +187,13 @@ impl CrossDiskApp {
     fn scan_device(&mut self, source: TargetSource, source_label: &str, dev: Arc<dyn BlockDevice>) {
         let parts = parse_partitions(dev.as_ref()).unwrap_or_default();
         if parts.is_empty() {
-            let info = probe_detailed(dev.as_ref());
+            let mut info = probe_detailed(dev.as_ref());
+            if info.kind == FsKind::Apfs
+                && let Some(reason) = check_apfs_container_protection(dev.as_ref())
+            {
+                info.read_only_protected = true;
+                info.notes = format!("[TIME MACHINE / SNAPSHOT — RO PROTECTED] {reason}");
+            }
             self.targets.push(DiscoveredTarget {
                 source,
                 source_label: source_label.to_string(),
@@ -193,6 +206,8 @@ impl CrossDiskApp {
                 vol_label: info.label.unwrap_or_default(),
                 dirty_journal: info.dirty_journal,
                 encrypted: info.encrypted,
+                read_only_protected: info.read_only_protected,
+                unjournaled: info.unjournaled,
                 notes: info.notes,
             });
             return;
@@ -202,7 +217,13 @@ impl CrossDiskApp {
             let Ok(slice) = PartitionSlice::new(dev.clone(), part.start, part.len) else {
                 continue;
             };
-            let info = probe_detailed(&slice);
+            let mut info = probe_detailed(&slice);
+            if info.kind == FsKind::Apfs
+                && let Some(reason) = check_apfs_container_protection(&slice)
+            {
+                info.read_only_protected = true;
+                info.notes = format!("[TIME MACHINE / SNAPSHOT — RO PROTECTED] {reason}");
+            }
             let scheme_label = match part.scheme {
                 PartitionScheme::Gpt => format!("GPT #{}", part.index),
                 PartitionScheme::Mbr => format!("MBR #{}", part.index),
@@ -224,6 +245,8 @@ impl CrossDiskApp {
                 vol_label: info.label.unwrap_or_default(),
                 dirty_journal: info.dirty_journal,
                 encrypted: info.encrypted,
+                read_only_protected: info.read_only_protected,
+                unjournaled: info.unjournaled,
                 notes: info.notes,
             });
         }
@@ -249,20 +272,40 @@ impl CrossDiskApp {
             return;
         }
         let drive = self.selected_drive.clone();
-        let writable = match target.fs_kind {
-            FsKind::Apfs => self.mount_rw && self.experimental_apfs_rw,
-            _ => self.mount_rw,
+        let writable = if target.read_only_protected {
+            if self.mount_rw && target.fs_kind == FsKind::Apfs && self.experimental_apfs_rw {
+                self.log("Protected Read-Only: APFS container holds Time Machine / snapshots.");
+            }
+            false
+        } else if target.unjournaled && !self.allow_unjournaled_rw {
+            false
+        } else {
+            match target.fs_kind {
+                FsKind::Apfs => self.mount_rw && self.experimental_apfs_rw,
+                _ => self.mount_rw,
+            }
         };
 
+        let mut volatile_cache_warn = false;
         let base_res: crossdisk_core::Result<Arc<dyn BlockDevice>> = match &target.source {
             TargetSource::PhysicalDisk(disk_idx) => {
-                WindowsDiskDevice::open(&disk_idx.to_string(), writable)
-                    .map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
+                let range = target.part_index.map(|_| (target.part_offset, target.part_len));
+                WindowsDiskDevice::open_range(&disk_idx.to_string(), writable, range).map(|d| {
+                    if writable && d.has_volatile_write_cache() {
+                        volatile_cache_warn = true;
+                    }
+                    Arc::new(d) as Arc<dyn BlockDevice>
+                })
             }
             TargetSource::ImageFile(p) => {
                 FileBlockDevice::open(p, writable).map(|d| Arc::new(d) as Arc<dyn BlockDevice>)
             }
         };
+        if volatile_cache_warn {
+            self.log(
+                "Warning: target disk reports volatile write-caching enabled; always wait for Explorer copy to finish.",
+            );
+        }
         let base = match base_res {
             Ok(b) => b,
             Err(e) => {
@@ -290,6 +333,7 @@ impl CrossDiskApp {
                 writable,
                 password,
                 experimental_apfs_rw: self.experimental_apfs_rw,
+                allow_unjournaled_rw: self.allow_unjournaled_rw,
             },
         ) {
             Ok(fs) => fs,
@@ -350,6 +394,27 @@ impl CrossDiskApp {
 
 impl eframe::App for CrossDiskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut disconnected_indices = Vec::new();
+        for (i, m) in self.active_mounts.iter().enumerate() {
+            if m.handle.as_ref().is_some_and(|h| h.is_disconnected()) {
+                disconnected_indices.push(i);
+            }
+        }
+        for i in disconnected_indices.into_iter().rev() {
+            let mut item = self.active_mounts.remove(i);
+            let drive = item.drive.clone();
+            if let Some(handle) = item.handle.take() {
+                let _ = handle.unmount();
+            }
+            self.log(format!(
+                "Warning: Device for {drive} was unplugged without Unmount — I/O locked and {drive} detached safely."
+            ));
+            self.refresh_drives();
+        }
+        if !self.active_mounts.is_empty() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             ui.heading("Cross Disk RS — APFS / HFS+ / Ext2-4 Mounter");
             ui.add_space(4.0);
@@ -434,6 +499,12 @@ impl eframe::App for CrossDiskApp {
                                 };
                                 ui.label(name_display);
                                 let mut flags = Vec::new();
+                                if t.read_only_protected {
+                                    flags.push("RO PROTECTED (TM/SNAP)");
+                                }
+                                if t.unjournaled {
+                                    flags.push("UNJOURNALED");
+                                }
                                 if t.dirty_journal {
                                     flags.push("DIRTY JOURNAL");
                                 }
@@ -461,8 +532,12 @@ impl eframe::App for CrossDiskApp {
                             ui.selectable_value(&mut self.selected_drive, d.clone(), d);
                         }
                     });
-                ui.checkbox(&mut self.mount_rw, "Read-Write (Ext/HFS+)");
+                ui.checkbox(&mut self.mount_rw, "Read-Write (Journaled Ext/HFS+)");
                 ui.checkbox(&mut self.experimental_apfs_rw, "Experimental APFS RW");
+                ui.checkbox(
+                    &mut self.allow_unjournaled_rw,
+                    "Allow legacy unjournaled RW (Ext2 / HFS+ no-journal)",
+                );
 
                 let can_mount = self.winfsp_ok
                     && self

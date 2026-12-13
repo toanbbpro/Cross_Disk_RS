@@ -27,6 +27,8 @@ pub enum Error {
     Crypto(String),
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
+    #[error("storage device was disconnected")]
+    DeviceDisconnected,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

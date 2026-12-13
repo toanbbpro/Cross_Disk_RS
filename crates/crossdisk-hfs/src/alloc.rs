@@ -1,12 +1,15 @@
+use std::collections::BTreeSet;
+
 use crossdisk_core::{Error, Result};
 
 /// In-memory view of the HFS+ AllocationFile bitmap (MSB-first bit ordering).
+#[derive(Clone)]
 pub struct HfsAllocator {
     pub bitmap: Vec<u8>,
     pub total_blocks: u32,
     pub free_blocks: u32,
     pub next_alloc: u32,
-    pub dirty_bytes: Vec<usize>, // byte indices touched, or just track dirty flag
+    pub dirty_sectors: BTreeSet<usize>,
     pub dirty: bool,
 }
 
@@ -17,7 +20,7 @@ impl HfsAllocator {
             total_blocks,
             free_blocks,
             next_alloc: next_alloc.min(total_blocks.saturating_sub(1)),
-            dirty_bytes: Vec::new(),
+            dirty_sectors: BTreeSet::new(),
             dirty: false,
         }
     }
@@ -37,6 +40,7 @@ impl HfsAllocator {
             } else {
                 self.bitmap[byte_idx] &= !(1 << bit_idx);
             }
+            self.dirty_sectors.insert(byte_idx / 512);
             self.dirty = true;
         }
     }

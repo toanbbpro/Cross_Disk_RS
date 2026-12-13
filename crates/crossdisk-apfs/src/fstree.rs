@@ -146,6 +146,17 @@ pub fn serialize_phys_ext_val(block_count: u64, owner_id: u64, refcnt: u32) -> V
     v
 }
 
+pub fn parse_phys_ext_val(val: &[u8]) -> Result<(u64, u64, u32)> {
+    if val.len() < 20 {
+        return Err(Error::Corrupt("truncated j_phys_ext_val_t".into()));
+    }
+    let raw_lk = le_u64(val, 0);
+    let block_count = raw_lk & 0x0FFF_FFFF_FFFF_FFFF;
+    let owner_id = le_u64(val, 8);
+    let refcnt = le_u32(val, 16);
+    Ok((block_count, owner_id, refcnt))
+}
+
 pub fn compare_fs_keys(a: &[u8], b: &[u8], hashed_drec: bool) -> Ordering {
     compare_fs_keys_with_mode(a, b, hashed_drec, false, false)
 }

@@ -57,10 +57,21 @@ pub struct OpenOptions {
     pub writable: bool,
     pub password: Option<String>,
     pub experimental_apfs_rw: bool,
+    pub allow_unjournaled_rw: bool,
 }
 
 pub trait Filesystem: Send + Sync {
     fn volume(&self) -> VolumeInfo;
+    fn is_disconnected(&self) -> bool {
+        false
+    }
+    fn check_online(&self) -> Result<()> {
+        if self.is_disconnected() {
+            Err(Error::DeviceDisconnected)
+        } else {
+            Ok(())
+        }
+    }
     fn root(&self) -> NodeId;
     fn lookup(&self, parent: NodeId, name: &str) -> Result<NodeId>;
     fn getattr(&self, id: NodeId) -> Result<Attr>;

@@ -12,11 +12,20 @@ use crossdisk_testkit::{
 };
 
 fn open_ext4(path: &std::path::Path, writable: bool) -> Ext4Fs {
+    open_ext4_with(path, writable, false)
+}
+
+fn open_ext4_with(
+    path: &std::path::Path,
+    writable: bool,
+    allow_unjournaled_rw: bool,
+) -> Ext4Fs {
     let dev = Arc::new(FileBlockDevice::open(path, writable).unwrap());
     Ext4Fs::open(
         dev,
         &OpenOptions {
             writable,
+            allow_unjournaled_rw,
             ..Default::default()
         },
     )
@@ -59,7 +68,7 @@ fn run_rw_suite(fs_type: &str, block_size: u32, extra_opts: &[&str], img_mb: u64
         assert!(out.status.success(), "e2fsck -fyD failed");
     }
 
-    let fs = open_ext4(&img, true);
+    let fs = open_ext4_with(&img, true, fs_type == "ext2");
     let root = fs.root();
 
     // Verify seed read-back
@@ -177,6 +186,23 @@ fn ext3_4k_rw() {
 #[test]
 fn ext2_4k_rw() {
     run_rw_suite("ext2", 4096, &[], 64);
+}
+
+#[test]
+fn ext2_defaults_to_read_only_without_allow_flag() {
+    if skip_external() {
+        return;
+    }
+    let tmp = TempWorkDir::new("ext2_ro_default");
+    let img = tmp.create_zero_image("ext2.img", 16 * 1024 * 1024);
+    mke2fs(&img, "ext2", 4096, &[], None);
+
+    let fs = open_ext4_with(&img, true, false);
+    assert!(fs.volume().read_only);
+    assert!(matches!(
+        fs.create(fs.root(), "blocked.txt", NodeKind::File),
+        Err(Error::ReadOnly)
+    ));
 }
 
 #[test]
