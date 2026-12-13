@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-use crossdisk_apfs::btree::{ApfsBTreeNode, BTNODE_FIXED_KV_SIZE, BTNODE_HASHED, BTNODE_LEAF, BTNODE_ROOT, BTreeInfo};
+use crossdisk_apfs::btree::{ApfsBTreeNode, BTNODE_FIXED_KV_SIZE, BTNODE_LEAF, BTNODE_ROOT, BTreeInfo};
 use crossdisk_apfs::crypto::{ApfsXtsDecryptor, build_synthetic_apple_keybags};
 use crossdisk_apfs::fstree::{
     APFS_INOBSD_COMPRESSED, APFS_ROOT_DIR_INO_NUM, ApfsDrec, ApfsDstream, ApfsFileExtent, ApfsInode,
@@ -189,6 +189,7 @@ fn encrypted_synthetic_container_unlock_and_read() {
     }
     .write_to(&mut apsb);
     put_le_u32(&mut apsb, 0x20, 0x4253_5041); // APSB
+    put_le_u64(&mut apsb, 0x38, 0x0000_0008); // APFS_INCOMPAT_NORMALIZATION_INSENSITIVE
     put_le_u64(&mut apsb, 0x58, 1); // fs_alloc_count
     put_le_u64(&mut apsb, 0x80, 5); // vol omap paddr
     put_le_u64(&mut apsb, 0x88, 0x401); // root_tree_oid
@@ -395,7 +396,7 @@ fn encrypted_synthetic_container_unlock_and_read() {
             obj_type: OBJ_VIRTUAL | OBJECT_TYPE_BTREE_NODE,
             subtype: OBJECT_TYPE_FSTREE,
         },
-        flags: BTNODE_ROOT | BTNODE_LEAF | BTNODE_HASHED,
+        flags: BTNODE_ROOT | BTNODE_LEAF,
         level: 0,
         records: fs_recs,
         info: Some(BTreeInfo {

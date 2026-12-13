@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crossdisk_core::{BlockDevice, Error, Result, read_exact_at};
+use crossdisk_core::{BlockDevice, Error, Result, read_exact_at, write_all_at};
 
 use crate::obj::{
     OBJECT_TYPE_CHECKPOINT_MAP, OBJECT_TYPE_NX_SUPERBLOCK, ObjHeader, le_u32, le_u64,
@@ -150,6 +150,7 @@ pub struct EphemeralMapping {
 pub struct LoadedContainer {
     pub nx: NxSuperblock,
     pub ephemeral_map: HashMap<u64, EphemeralMapping>,
+    pub ephemeral_order: Vec<EphemeralMapping>,
     pub desc_block: u64,
 }
 
@@ -174,6 +175,7 @@ pub fn load_latest_container(dev: &dyn BlockDevice) -> Result<LoadedContainer> {
         return Ok(LoadedContainer {
             nx: nx0,
             ephemeral_map: HashMap::new(),
+            ephemeral_order: Vec::new(),
             desc_block: 0,
         });
     }
@@ -199,20 +201,22 @@ pub fn load_latest_container(dev: &dyn BlockDevice) -> Result<LoadedContainer> {
     candidates.sort_by_key(|a| std::cmp::Reverse(a.1.header.xid));
 
     for (bno, cand) in candidates {
-        if let Ok(eph) = read_checkpoint_mappings(dev, &cand) {
+        if let Ok((eph, order)) = read_checkpoint_mappings(dev, &cand) {
             return Ok(LoadedContainer {
                 nx: cand,
                 ephemeral_map: eph,
+                ephemeral_order: order,
                 desc_block: bno,
             });
         }
     }
 
     // Fallback to block 0 if ring had no valid checkpoint map
-    let eph = read_checkpoint_mappings(dev, &nx0).unwrap_or_default();
+    let (eph, order) = read_checkpoint_mappings(dev, &nx0).unwrap_or_default();
     Ok(LoadedContainer {
         nx: nx0,
         ephemeral_map: eph,
+        ephemeral_order: order,
         desc_block: 0,
     })
 }
@@ -220,11 +224,12 @@ pub fn load_latest_container(dev: &dyn BlockDevice) -> Result<LoadedContainer> {
 fn read_checkpoint_mappings(
     dev: &dyn BlockDevice,
     nx: &NxSuperblock,
-) -> Result<HashMap<u64, EphemeralMapping>> {
+) -> Result<(HashMap<u64, EphemeralMapping>, Vec<EphemeralMapping>)> {
     let mut map = HashMap::new();
+    let mut order = Vec::new();
     let ring_len = nx.desc_ring_len();
     if ring_len == 0 || nx.xp_desc_len <= 1 {
-        return Ok(map);
+        return Ok((map, order));
     }
     let bs = nx.block_size as u64;
     // The checkpoint maps precede the NXSB in the descriptor ring (xp_desc_len - 1 blocks).
@@ -248,21 +253,82 @@ fn read_checkpoint_mappings(
         for i in 0..cpm_count {
             let off = 0x28 + i * 40;
             let oid = le_u64(&buf, off + 24);
-            map.insert(
+            let m = EphemeralMapping {
+                obj_type: le_u32(&buf, off),
+                subtype: le_u32(&buf, off + 4),
+                size: le_u32(&buf, off + 8),
+                fs_oid: le_u64(&buf, off + 16),
                 oid,
-                EphemeralMapping {
-                    obj_type: le_u32(&buf, off),
-                    subtype: le_u32(&buf, off + 4),
-                    size: le_u32(&buf, off + 8),
-                    fs_oid: le_u64(&buf, off + 16),
-                    oid,
-                    paddr: le_u64(&buf, off + 32),
-                },
-            );
+                paddr: le_u64(&buf, off + 32),
+            };
+            order.push(m.clone());
+            map.insert(oid, m);
         }
         if (cpm_flags & CHECKPOINT_MAP_LAST) != 0 {
             break;
         }
     }
-    Ok(map)
+    Ok((map, order))
+}
+
+/// Read an ephemeral object across the checkpoint data ring (wrapping modulo `xp_data_blocks`).
+pub fn read_ephemeral_object(
+    dev: &dyn BlockDevice,
+    nx: &NxSuperblock,
+    mapping: &EphemeralMapping,
+) -> Result<Vec<u8>> {
+    let bs = nx.block_size as usize;
+    let sz = mapping.size as usize;
+    if sz < bs || !sz.is_multiple_of(bs) {
+        return Err(Error::Corrupt(format!("invalid ephemeral size {sz}")));
+    }
+    let blocks = sz / bs;
+    let ring_len = nx.data_ring_len() as u64;
+    let base = nx.xp_data_base;
+    let start_idx = mapping
+        .paddr
+        .checked_sub(base)
+        .ok_or_else(|| Error::Corrupt("ephemeral paddr below xp_data_base".into()))?;
+    let mut out = vec![0u8; sz];
+    for i in 0..blocks {
+        let bno = if ring_len > 0 {
+            base + (start_idx + i as u64) % ring_len
+        } else {
+            mapping.paddr + i as u64
+        };
+        read_exact_at(dev, bno * bs as u64, &mut out[i * bs..(i + 1) * bs])?;
+    }
+    if !verify_checksum(&out) {
+        return Err(Error::Corrupt(format!(
+            "ephemeral object {} checksum mismatch",
+            mapping.oid
+        )));
+    }
+    Ok(out)
+}
+
+/// Write raw blocks sequentially into the checkpoint data ring starting at `start_slot` (wrapping modulo `xp_data_blocks`).
+pub fn write_data_ring_object(
+    dev: &dyn BlockDevice,
+    nx: &NxSuperblock,
+    start_slot: u32,
+    data: &[u8],
+) -> Result<(u64, u32)> {
+    let bs = nx.block_size as usize;
+    let ring_len = nx.data_ring_len();
+    if ring_len == 0 || !data.len().is_multiple_of(bs) {
+        return Err(Error::Corrupt("invalid data ring write".into()));
+    }
+    let blocks = (data.len() / bs) as u32;
+    let first_paddr = nx.xp_data_base + (start_slot % ring_len) as u64;
+    for i in 0..blocks {
+        let slot = (start_slot + i) % ring_len;
+        let paddr = nx.xp_data_base + slot as u64;
+        write_all_at(
+            dev,
+            paddr * bs as u64,
+            &data[i as usize * bs..(i as usize + 1) * bs],
+        )?;
+    }
+    Ok((first_paddr, (start_slot + blocks) % ring_len))
 }

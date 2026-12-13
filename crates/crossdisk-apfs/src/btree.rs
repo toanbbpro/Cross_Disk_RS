@@ -169,11 +169,28 @@ impl ApfsBTreeNode {
         })
     }
 
+    fn required_table_len(&self, block_size: usize) -> usize {
+        if self.is_fixed() {
+            let fk = self
+                .info
+                .map(|i| i.max_k(self.fixed_key_size))
+                .unwrap_or(self.fixed_key_size)
+                .max(1);
+            let fv = self
+                .info
+                .map(|i| i.bt_fixed_val(self.is_leaf(), self.fixed_val_size))
+                .unwrap_or(if self.is_leaf() { self.fixed_val_size } else { 8 })
+                .max(1);
+            let count = (block_size.saturating_sub(BTN_HDR_SIZE)) / (fk + fv + 4);
+            (count * 4).max(self.records.len() * 4)
+        } else {
+            (self.records.len() * 8).max(8)
+        }
+    }
+
     pub fn fits(&self, block_size: usize) -> bool {
         let is_root = self.is_root();
-        let is_fixed = self.is_fixed();
-        let toc_entry = if is_fixed { 4 } else { 8 };
-        let toc_len = self.records.len() * toc_entry;
+        let toc_len = self.required_table_len(block_size);
         let keys_len: usize = self.records.iter().map(|(k, _)| k.len()).sum();
         let vals_len: usize = self.records.iter().map(|(_, v)| v.len()).sum();
         let val_end = block_size - if is_root { BTREE_INFO_SIZE } else { 0 };
@@ -192,7 +209,7 @@ impl ApfsBTreeNode {
         let is_fixed = self.is_fixed();
         let nkeys = self.records.len();
         let toc_entry = if is_fixed { 4 } else { 8 };
-        let toc_len = nkeys * toc_entry;
+        let toc_len = self.required_table_len(block_size);
         let toc_start = BTN_HDR_SIZE;
         let key_base = toc_start + toc_len;
         let val_end = block_size - if is_root { BTREE_INFO_SIZE } else { 0 };

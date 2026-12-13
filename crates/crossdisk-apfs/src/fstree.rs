@@ -11,6 +11,7 @@ use crate::obj::{le_u16, le_u32, le_u64, put_le_u16, put_le_u32, put_le_u64};
 pub const APFS_OBJ_ID_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
 pub const APFS_OBJ_TYPE_SHIFT: u32 = 60;
 
+pub const APFS_TYPE_EXTENT: u8 = 2;
 pub const APFS_TYPE_INODE: u8 = 3;
 pub const APFS_TYPE_XATTR: u8 = 4;
 pub const APFS_TYPE_SIBLING_LINK: u8 = 5;
@@ -18,6 +19,12 @@ pub const APFS_TYPE_DSTREAM_ID: u8 = 6;
 pub const APFS_TYPE_FILE_EXTENT: u8 = 8;
 pub const APFS_TYPE_DIR_REC: u8 = 9;
 pub const APFS_TYPE_SIBLING_MAP: u8 = 12;
+
+pub const APFS_KIND_NEW: u64 = 1;
+pub const APFS_INODE_NO_RSRC_FORK: u64 = 0x0000_8000;
+pub const DT_DIR: u16 = 4;
+pub const DT_REG: u16 = 8;
+pub const DT_LNK: u16 = 10;
 
 pub const APFS_ROOT_DIR_INO_NUM: u64 = 2;
 pub const APFS_MIN_USER_INO_NUM: u64 = 16;
@@ -120,6 +127,25 @@ pub fn make_dstream_id_key(dstream_id: u64) -> Vec<u8> {
     k
 }
 
+pub fn make_phys_ext_key(paddr: u64) -> Vec<u8> {
+    let mut k = vec![0u8; 8];
+    put_le_u64(&mut k, 0, make_key_header(paddr, APFS_TYPE_EXTENT));
+    k
+}
+
+pub fn serialize_dstream_id_val(refcnt: u32) -> Vec<u8> {
+    refcnt.to_le_bytes().to_vec()
+}
+
+pub fn serialize_phys_ext_val(block_count: u64, owner_id: u64, refcnt: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 20];
+    let lk = (block_count & 0x0FFF_FFFF_FFFF_FFFF) | (APFS_KIND_NEW << 60);
+    put_le_u64(&mut v, 0, lk);
+    put_le_u64(&mut v, 8, owner_id);
+    put_le_u32(&mut v, 16, refcnt);
+    v
+}
+
 pub fn compare_fs_keys(a: &[u8], b: &[u8], hashed_drec: bool) -> Ordering {
     compare_fs_keys_with_mode(a, b, hashed_drec, false, false)
 }
@@ -140,6 +166,9 @@ pub fn compare_fs_keys_with_mode(
     let tb = key_type(b);
     if ta != tb {
         return ta.cmp(&tb);
+    }
+    if a.len() <= 8 || b.len() <= 8 {
+        return a.len().cmp(&b.len());
     }
     match ta {
         APFS_TYPE_DIR_REC => {
@@ -299,7 +328,7 @@ impl ApfsInode {
             put_le_u64(&mut b, 16, ds.default_crypto_id);
             put_le_u64(&mut b, 24, ds.total_bytes_written);
             put_le_u64(&mut b, 32, ds.total_bytes_read);
-            xfields.push((INO_EXT_TYPE_DSTREAM, 0x01, b)); // APFS_XF_DATA_DEPENDENT
+            xfields.push((INO_EXT_TYPE_DSTREAM, 0x20, b)); // APFS_XF_SYSTEM_FIELD
         }
 
         let xf_meta_len = if xfields.is_empty() {
@@ -308,7 +337,6 @@ impl ApfsInode {
             4 + xfields.len() * 4
         };
         let xf_data_len: usize = xfields.iter().map(|(_, _, d)| (d.len() + 7) & !7).sum();
-        let xf_used_raw: usize = xfields.iter().map(|(_, _, d)| d.len()).sum();
 
         let mut out = vec![0u8; 0x5C + xf_meta_len + xf_data_len];
         put_le_u64(&mut out, 0x00, self.parent_id);
@@ -327,7 +355,7 @@ impl ApfsInode {
 
         if !xfields.is_empty() {
             put_le_u16(&mut out, 0x5C, xfields.len() as u16);
-            put_le_u16(&mut out, 0x5E, xf_used_raw as u16);
+            put_le_u16(&mut out, 0x5E, xf_data_len as u16);
             let mut data_off = 0x5C + xf_meta_len;
             for (i, (t, f, d)) in xfields.into_iter().enumerate() {
                 let m = 0x60 + i * 4;
