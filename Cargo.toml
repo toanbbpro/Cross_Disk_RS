@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crossdisk-core",
+    "crates/crossdisk-ext4",
+    "crates/crossdisk-hfs",
+    "crates/crossdisk-apfs",
+    "crates/crossdisk-winfsp",
+    "crates/crossdisk-cli",
+    "crates/crossdisk-app",
+    "crates/crossdisk-testkit",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

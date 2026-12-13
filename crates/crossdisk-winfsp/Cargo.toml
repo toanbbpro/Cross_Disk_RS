@@ -1,0 +1,14 @@
+[package]
+name = "crossdisk-winfsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossdisk-core = { path = "../crossdisk-core" }
+crossdisk-ext4 = { path = "../crossdisk-ext4" }
+crossdisk-hfs = { path = "../crossdisk-hfs" }
+crossdisk-apfs = { path = "../crossdisk-apfs" }
+winfsp = { version = "0.13", default-features = false, features = ["delayload", "handle-util"] }
+
+[build-dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload"] }

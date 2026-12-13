@@ -1,0 +1,8 @@
+[package]
+name = "crossdisk-ext4"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossdisk-core = { path = "../crossdisk-core" }
+crc32c = "0.6"

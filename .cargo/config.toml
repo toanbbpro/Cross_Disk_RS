@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+LIBCLANG_PATH = "C:\\Users\\toanb\\tools\\llvm\\bin"
+CROSSDISK_CYGWIN_SBIN = "C:\\Users\\toanb\\cygwin64\\usr\\sbin"
+CROSSDISK_CYGWIN_BIN = "C:\\Users\\toanb\\cygwin64\\bin"

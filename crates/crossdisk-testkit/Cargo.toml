@@ -1,0 +1,7 @@
+[package]
+name = "crossdisk-testkit"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossdisk-core = { path = "../crossdisk-core" }

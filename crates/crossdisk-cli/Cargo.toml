@@ -1,0 +1,19 @@
+[package]
+name = "crossdisk-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "crossdisk"
+path = "src/main.rs"
+
+[dependencies]
+crossdisk-core = { path = "../crossdisk-core" }
+crossdisk-ext4 = { path = "../crossdisk-ext4" }
+crossdisk-hfs = { path = "../crossdisk-hfs" }
+crossdisk-apfs = { path = "../crossdisk-apfs" }
+crossdisk-winfsp = { path = "../crossdisk-winfsp" }
+clap = { version = "4.6", features = ["derive"] }
+
+[build-dependencies]
+winfsp = { version = "0.13", default-features = false, features = ["delayload"] }

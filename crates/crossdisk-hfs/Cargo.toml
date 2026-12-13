@@ -1,0 +1,8 @@
+[package]
+name = "crossdisk-hfs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crossdisk-core = { path = "../crossdisk-core" }
+unicode-normalization = "0.1"
