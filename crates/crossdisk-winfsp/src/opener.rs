@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crossdisk_apfs::ApfsFs;
 use crossdisk_core::{BlockDevice, Error, Filesystem, FsKind, OpenOptions, Result, probe};
 use crossdisk_ext4::Ext4Fs;
 use crossdisk_hfs::HfsFs;
@@ -13,9 +14,7 @@ pub fn open_filesystem(
     match kind {
         FsKind::Ext2 | FsKind::Ext3 | FsKind::Ext4 => Ok(Arc::new(Ext4Fs::open(dev, opts)?)),
         FsKind::HfsPlus | FsKind::Hfsx => Ok(Arc::new(HfsFs::open(dev, opts)?)),
-        FsKind::Apfs => Err(Error::Unsupported(
-            "APFS engine pending Step 6 implementation".into(),
-        )),
+        FsKind::Apfs => Ok(Arc::new(ApfsFs::open(dev, opts)?)),
         FsKind::Unknown => Err(Error::Unsupported("unrecognized filesystem".into())),
     }
 }

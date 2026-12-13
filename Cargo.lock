@@ -862,6 +862,7 @@ dependencies = [
  "caseless",
  "crc32c",
  "crossdisk-core",
+ "crossdisk-testkit",
  "flate2",
  "hmac",
  "pbkdf2",
@@ -927,6 +928,7 @@ version = "0.1.0"
 name = "crossdisk-winfsp"
 version = "0.1.0"
 dependencies = [
+ "crossdisk-apfs",
  "crossdisk-core",
  "crossdisk-ext4",
  "crossdisk-hfs",
