@@ -1,7 +1,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use crossdisk_apfs::ApfsFs;
+use crossdisk_apfs::{ApfsFs, CrashPoint};
 use crossdisk_core::{Error, FileBlockDevice, Filesystem, MemBlockDevice, NodeKind, OpenOptions};
 use crossdisk_testkit::{TempWorkDir, assert_apfsck_clean, mkapfs, seven_zip_exe, skip_external};
 use unicode_normalization::UnicodeNormalization;
@@ -258,4 +258,74 @@ fn apfs_rw_nospace_and_delete_recovery() {
     let fs = ApfsFs::open(dev, &OpenOptions::default()).unwrap();
     let retry = fs.lookup(fs.root(), "retry.bin").unwrap();
     assert_eq!(fs.getattr(retry).unwrap().size, 1536 * 1024);
+}
+
+#[test]
+fn apfs_crash_after_data_before_checkpoint_recovers_old_state() {
+    if skip_external() {
+        return;
+    }
+    let dir = TempWorkDir::new("apfs_crash_step1");
+    let img = dir.create_zero_image("crash1.img", 16 * 1024 * 1024);
+    mkapfs(&img, "CrashStep1");
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let root = fs.root();
+        let f = fs.create(root, "committed.txt", NodeKind::File).unwrap();
+        fs.write(f, 0, b"stable-v1").unwrap();
+
+        fs.set_crash_point(Some(CrashPoint::AfterDataBeforeCheckpoint));
+        let err = fs
+            .create(root, "uncommitted.txt", NodeKind::File)
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        // Poisoned instance refuses further ops without touching disk
+        assert!(fs.create(root, "after_crash.txt", NodeKind::File).is_err());
+    }
+
+    assert_apfsck_clean(&img);
+
+    let dev = Arc::new(FileBlockDevice::open(&img, false).unwrap());
+    let fs = ApfsFs::open(dev, &OpenOptions::default()).unwrap();
+    let root = fs.root();
+    let c = fs.lookup(root, "committed.txt").unwrap();
+    assert_eq!(read_all(&fs, c), b"stable-v1");
+    assert!(matches!(
+        fs.lookup(root, "uncommitted.txt"),
+        Err(Error::NotFound)
+    ));
+}
+
+#[test]
+fn apfs_crash_after_checkpoint_before_block0_recovers_new_state_from_ring() {
+    if skip_external() {
+        return;
+    }
+    let dir = TempWorkDir::new("apfs_crash_step2");
+    let img = dir.create_zero_image("crash2.img", 16 * 1024 * 1024);
+    mkapfs(&img, "CrashStep2");
+
+    {
+        let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
+        let fs = ApfsFs::open(dev, &rw_opts()).unwrap();
+        let root = fs.root();
+        let f = fs.create(root, "base.txt", NodeKind::File).unwrap();
+        fs.write(f, 0, b"v0").unwrap();
+
+        fs.set_crash_point(Some(CrashPoint::AfterCheckpointBeforeBlock0));
+        let err = fs
+            .create(root, "ring_only.txt", NodeKind::File)
+            .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+    }
+
+    assert_apfsck_clean(&img);
+
+    let dev = Arc::new(FileBlockDevice::open(&img, false).unwrap());
+    let fs = ApfsFs::open(dev, &OpenOptions::default()).unwrap();
+    let root = fs.root();
+    assert_eq!(read_all(&fs, fs.lookup(root, "base.txt").unwrap()), b"v0");
+    assert!(fs.lookup(root, "ring_only.txt").is_ok());
 }
