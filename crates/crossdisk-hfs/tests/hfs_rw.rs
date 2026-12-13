@@ -2,8 +2,8 @@ use std::fs;
 use std::sync::Arc;
 
 use crossdisk_core::{
-    BlockDevice, Error, FileBlockDevice, Filesystem, NodeKind, OpenOptions, read_exact_at,
-    write_all_at,
+    BlockDevice, Error, FileBlockDevice, Filesystem, MemBlockDevice, NodeKind, OpenOptions,
+    read_exact_at, write_all_at,
 };
 use crossdisk_hfs::journal::{JournalHeader, JournalInfoBlock, calc_apple_checksum};
 use crossdisk_hfs::{HfsCrashPoint, HfsFs, format_hfs};
@@ -24,16 +24,11 @@ fn read_all(fs: &HfsFs, id: u64) -> Vec<u8> {
 }
 
 fn run_hfs_rw_suite(hfsx: bool, with_journal: bool) {
-    let tmp = TempWorkDir::new("hfs_rw");
-    let img = tmp.create_zero_image("mac.img", 32 * 1024 * 1024);
-    {
-        let dev = FileBlockDevice::open(&img, true).unwrap();
-        format_hfs(&dev, "MacDrive", hfsx, with_journal).unwrap();
-    }
+    let mem_dev = Arc::new(MemBlockDevice::new(32 * 1024 * 1024, 512, false));
+    format_hfs(mem_dev.as_ref(), "MacDrive", hfsx, with_journal).unwrap();
 
-    let dev = Arc::new(FileBlockDevice::open(&img, true).unwrap());
     let fs = HfsFs::open(
-        dev,
+        mem_dev.clone(),
         &OpenOptions {
             writable: true,
             allow_unjournaled_rw: !with_journal,
@@ -119,7 +114,8 @@ fn run_hfs_rw_suite(hfsx: bool, with_journal: bool) {
     drop(fs);
 
     // Reopen and verify persistence + 7-Zip extraction equality
-    let dev_ro = Arc::new(FileBlockDevice::open(&img, false).unwrap());
+    let snap = mem_dev.snapshot();
+    let dev_ro = Arc::new(MemBlockDevice::from_vec(snap.clone(), 512, true));
     let fs_ro = HfsFs::open(dev_ro, &OpenOptions::default()).unwrap();
     fs_ro.check_invariants().unwrap();
     assert_eq!(
@@ -133,6 +129,9 @@ fn run_hfs_rw_suite(hfsx: bool, with_journal: bool) {
     drop(fs_ro);
 
     if !skip_external() {
+        let tmp = TempWorkDir::new("hfs_rw");
+        let img = tmp.file("mac.img");
+        fs::write(&img, &snap).unwrap();
         let ext_dir = tmp.file("7z_out");
         fs::create_dir_all(&ext_dir).unwrap();
         seven_zip_extract(&img, &ext_dir);
