@@ -874,10 +874,7 @@ dependencies = [
 name = "crossdisk-app"
 version = "0.1.0"
 dependencies = [
- "crossdisk-apfs",
  "crossdisk-core",
- "crossdisk-ext4",
- "crossdisk-hfs",
  "crossdisk-winfsp",
  "eframe",
  "embed-manifest",

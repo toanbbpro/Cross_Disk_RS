@@ -9,15 +9,12 @@ path = "src/main.rs"
 
 [dependencies]
 crossdisk-core = { path = "../crossdisk-core" }
-crossdisk-ext4 = { path = "../crossdisk-ext4" }
-crossdisk-hfs = { path = "../crossdisk-hfs" }
-crossdisk-apfs = { path = "../crossdisk-apfs" }
 crossdisk-winfsp = { path = "../crossdisk-winfsp" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
-    "Win32_Security",
-    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
