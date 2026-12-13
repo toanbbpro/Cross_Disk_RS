@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 crossdisk-core = { path = "../crossdisk-core" }
 crc32c = "0.6"
+
+[dev-dependencies]
+crossdisk-testkit = { path = "../crossdisk-testkit" }

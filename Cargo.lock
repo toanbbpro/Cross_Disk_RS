@@ -913,6 +913,7 @@ version = "0.1.0"
 dependencies = [
  "crc32c",
  "crossdisk-core",
+ "crossdisk-testkit",
 ]
 
 [[package]]
@@ -926,9 +927,6 @@ dependencies = [
 [[package]]
 name = "crossdisk-testkit"
 version = "0.1.0"
-dependencies = [
- "crossdisk-core",
-]
 
 [[package]]
 name = "crossdisk-winfsp"
