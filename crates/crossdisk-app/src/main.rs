@@ -644,26 +644,15 @@ impl eframe::App for CrossDiskApp {
                 ui.add_space(4.0);
             }
 
-            ui.horizontal(|ui| {
-                ui.label("Image file:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.image_path_input)
-                        .desired_width(420.0)
-                        .hint_text("Path to .img / .dmg raw partition image"),
-                );
-                if ui.button("Open image...").clicked()
-                    && let Some(p) = pick_image_dialog()
-                {
-                    self.image_path_input = p.display().to_string();
-                    self.refresh_all();
-                }
-                if ui.button("Refresh").clicked() {
-                    self.refresh_all();
-                }
-            });
-
             ui.separator();
-            ui.label(egui::RichText::new("Detected Disks & Partitions").strong());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Detected Disks & Partitions").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_all();
+                    }
+                });
+            });
 
             let targets_height = (ui.available_height() * 0.52).clamp(280.0, 520.0);
             egui::ScrollArea::vertical()
@@ -713,6 +702,8 @@ impl eframe::App for CrossDiskApp {
                                         egui::vec2(w, 18.0),
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
+                                            ui.set_min_width(w);
+                                            ui.set_max_width(w);
                                             ui.add(egui::Label::new(text).truncate());
                                         },
                                     );
@@ -776,6 +767,8 @@ impl eframe::App for CrossDiskApp {
                                                 egui::vec2(COL_PART, 18.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
+                                                    ui.set_min_width(COL_PART);
+                                                    ui.set_max_width(COL_PART);
                                                     if ui
                                                         .selectable_label(selected, &t.scheme_label)
                                                         .clicked()
@@ -930,6 +923,25 @@ impl eframe::App for CrossDiskApp {
             if let Some(i) = unmount_idx {
                 self.unmount_at(i);
             }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("Image file:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.image_path_input)
+                        .desired_width(460.0)
+                        .hint_text("Path to .img / .dmg raw partition image"),
+                );
+                if ui.button("Open image...").clicked()
+                    && let Some(p) = pick_image_dialog()
+                {
+                    self.image_path_input = p.display().to_string();
+                    self.refresh_all();
+                }
+                if !self.image_path_input.trim().is_empty() && ui.button("Load").clicked() {
+                    self.refresh_all();
+                }
+            });
 
             ui.separator();
             egui::CollapsingHeader::new(
