@@ -72,6 +72,25 @@ struct DiscoveredTarget {
     notes: String,
 }
 
+impl DiscoveredTarget {
+    fn source_desc_label(&self) -> String {
+        format!("{} ({})", self.source_label, self.scheme_label)
+    }
+
+    fn target_key(&self) -> String {
+        let (is_disk, target_str) = match &self.source {
+            TargetSourceTag::PhysicalDisk(disk_idx) => (true, disk_idx.to_string()),
+            TargetSourceTag::ImageFile(p) => (false, p.display().to_string()),
+        };
+        worker::canonical_target_key(
+            is_disk,
+            &target_str,
+            self.part_index.map(|_| self.part_offset),
+            self.part_len,
+        )
+    }
+}
+
 struct PasswordModal {
     target_idx: usize,
     drive: String,
@@ -103,6 +122,7 @@ struct CrossDiskApp {
     mount_rw: bool,
     experimental_apfs_rw: bool,
     allow_unjournaled_rw: bool,
+    open_after_mount: bool,
     active_mounts: Vec<ManagedMount>,
     last_mount_poll: Instant,
     password_modal: Option<PasswordModal>,
@@ -128,6 +148,7 @@ impl CrossDiskApp {
             mount_rw: true,
             experimental_apfs_rw: false,
             allow_unjournaled_rw: false,
+            open_after_mount: true,
             active_mounts: Vec::new(),
             last_mount_poll: Instant::now(),
             password_modal: None,
@@ -225,6 +246,18 @@ impl CrossDiskApp {
         }
     }
 
+    fn mounted_drive_for(&self, target: &DiscoveredTarget) -> Option<&str> {
+        let key = target.target_key();
+        let fallback_desc = target.source_desc_label();
+        self.active_mounts
+            .iter()
+            .find(|m| {
+                (!m.target_key.is_empty() && m.target_key == key)
+                    || (m.target_key.is_empty() && m.source_desc == fallback_desc)
+            })
+            .map(|m| m.drive.as_str())
+    }
+
     fn refresh_all(&mut self) {
         self.sync_mounts(false);
         self.refresh_drives();
@@ -250,9 +283,11 @@ impl CrossDiskApp {
                 self.probe_image(p);
             }
         }
-        if !self.targets.is_empty() && self.selected_target.is_none() {
-            self.selected_target = Some(0);
-        }
+        self.selected_target = self
+            .targets
+            .iter()
+            .position(|t| t.fs_kind != FsKind::Unknown && self.mounted_drive_for(t).is_none())
+            .or_else(|| self.targets.iter().position(|t| t.fs_kind != FsKind::Unknown));
     }
 
     fn probe_image(&mut self, path: PathBuf) {
@@ -349,6 +384,16 @@ impl CrossDiskApp {
             self.log(WINFSP_MISSING_MSG);
             return;
         }
+        if target.fs_kind == FsKind::Unknown {
+            return;
+        }
+        if let Some(existing) = self.mounted_drive_for(&target).map(str::to_string) {
+            self.log(format!(
+                "Already mounted: {} is already mounted at {existing}.",
+                target.source_desc_label()
+            ));
+            return;
+        }
         if target.encrypted && password.is_none() {
             self.password_modal = Some(PasswordModal {
                 target_idx: idx,
@@ -409,8 +454,21 @@ impl CrossDiskApp {
                 if !mounted.notes.is_empty() {
                     self.log(format!("  Note: {}", mounted.notes));
                 }
+                let mounted_drive = mounted.drive.clone();
                 self.active_mounts.push(mounted);
                 self.refresh_drives();
+                if self.open_after_mount {
+                    std::thread::spawn(move || {
+                        let root = format!("{mounted_drive}\\");
+                        for _ in 0..20 {
+                            if std::path::Path::new(&root).exists() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        open_url_in_browser(&root);
+                    });
+                }
             }
             Err(e) => {
                 self.log(format!("Mount failed on {drive}: {e}"));
@@ -609,60 +667,119 @@ impl eframe::App for CrossDiskApp {
 
             egui::ScrollArea::vertical()
                 .id_salt("targets_scroll")
-                .max_height(210.0)
+                .max_height(230.0)
                 .show(ui, |ui| {
-                    egui::Grid::new("targets_grid")
-                        .striped(true)
-                        .min_col_width(70.0)
-                        .show(ui, |ui| {
-                            ui.strong("Source");
-                            ui.strong("Part");
-                            ui.strong("Size");
-                            ui.strong("FS");
-                            ui.strong("Label / Name");
-                            ui.strong("Status / Notes");
-                            ui.end_row();
+                    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+                    for (i, t) in self.targets.iter().enumerate() {
+                        if let Some(g) = groups.iter_mut().find(|(lbl, _)| lbl == &t.source_label) {
+                            g.1.push(i);
+                        } else {
+                            groups.push((t.source_label.clone(), vec![i]));
+                        }
+                    }
 
-                            for (i, t) in self.targets.iter().enumerate() {
-                                let selected = self.selected_target == Some(i);
-                                if ui.selectable_label(selected, &t.source_label).clicked() {
-                                    self.selected_target = Some(i);
-                                }
-                                ui.label(&t.scheme_label);
-                                ui.label(format_size(t.part_len));
-                                ui.label(t.fs_kind.as_str());
-                                let name_display = if !t.vol_label.is_empty() {
-                                    t.vol_label.clone()
-                                } else {
-                                    t.part_name.clone()
-                                };
-                                ui.label(name_display);
-                                let mut flags = Vec::new();
-                                if t.read_only_protected {
-                                    flags.push("RO PROTECTED (TM/SNAP)");
-                                }
-                                if t.unjournaled {
-                                    flags.push("UNJOURNALED");
-                                }
-                                if t.dirty_journal {
-                                    flags.push("DIRTY JOURNAL");
-                                }
-                                if t.encrypted {
-                                    flags.push("ENCRYPTED");
-                                }
-                                let status = if flags.is_empty() {
-                                    t.notes.clone()
-                                } else {
-                                    format!("{} — {}", flags.join(", "), t.notes)
-                                };
-                                ui.label(status);
-                                ui.end_row();
-                            }
-                        });
+                    for (g_idx, (group_label, indices)) in groups.into_iter().enumerate() {
+                        let supported_cnt = indices
+                            .iter()
+                            .filter(|&&i| self.targets[i].fs_kind != FsKind::Unknown)
+                            .count();
+                        let header_text = if supported_cnt > 0 {
+                            egui::RichText::new(format!(
+                                "{group_label}  ({supported_cnt}/{} supported)",
+                                indices.len()
+                            ))
+                            .strong()
+                        } else {
+                            egui::RichText::new(format!(
+                                "{group_label}  (0/{} supported)",
+                                indices.len()
+                            ))
+                            .weak()
+                        };
+
+                        egui::CollapsingHeader::new(header_text)
+                            .id_salt(("disk_group", g_idx))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                egui::Grid::new(("targets_grid", g_idx))
+                                    .striped(true)
+                                    .min_col_width(70.0)
+                                    .show(ui, |ui| {
+                                        ui.strong("Part");
+                                        ui.strong("Size");
+                                        ui.strong("FS");
+                                        ui.strong("Label / Name");
+                                        ui.strong("Status / Notes");
+                                        ui.end_row();
+
+                                        for i in indices {
+                                            let t = &self.targets[i];
+                                            let recognized = t.fs_kind != FsKind::Unknown;
+                                            let mounted_at =
+                                                self.mounted_drive_for(t).map(str::to_string);
+                                            let name_display = if !t.vol_label.is_empty() {
+                                                t.vol_label.clone()
+                                            } else {
+                                                t.part_name.clone()
+                                            };
+
+                                            if !recognized {
+                                                ui.weak(&t.scheme_label);
+                                                ui.weak(format_size(t.part_len));
+                                                ui.weak(t.fs_kind.as_str());
+                                                ui.weak(name_display);
+                                                ui.weak(&t.notes);
+                                                ui.end_row();
+                                                continue;
+                                            }
+
+                                            let selected = self.selected_target == Some(i);
+                                            if ui.selectable_label(selected, &t.scheme_label).clicked()
+                                            {
+                                                self.selected_target = Some(i);
+                                            }
+                                            ui.label(format_size(t.part_len));
+                                            ui.label(t.fs_kind.as_str());
+                                            ui.label(name_display);
+
+                                            let mut flags = Vec::new();
+                                            if let Some(d) = &mounted_at {
+                                                flags.push(format!("MOUNTED ({d})"));
+                                            }
+                                            if t.read_only_protected {
+                                                flags.push("RO PROTECTED (TM/SNAP)".into());
+                                            }
+                                            if t.unjournaled {
+                                                flags.push("UNJOURNALED".into());
+                                            }
+                                            if t.dirty_journal {
+                                                flags.push("DIRTY JOURNAL".into());
+                                            }
+                                            if t.encrypted {
+                                                flags.push("ENCRYPTED".into());
+                                            }
+                                            let status = if flags.is_empty() {
+                                                t.notes.clone()
+                                            } else {
+                                                format!("{} — {}", flags.join(", "), t.notes)
+                                            };
+                                            if mounted_at.is_some() {
+                                                ui.colored_label(
+                                                    egui::Color32::from_rgb(100, 210, 120),
+                                                    status,
+                                                );
+                                            } else {
+                                                ui.label(status);
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
                 });
 
             ui.separator();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Drive:");
                 egui::ComboBox::from_id_salt("drive_combo")
                     .selected_text(&self.selected_drive)
@@ -677,14 +794,21 @@ impl eframe::App for CrossDiskApp {
                     &mut self.allow_unjournaled_rw,
                     "Allow legacy unjournaled RW (Ext2 / HFS+ no-journal)",
                 );
+                ui.checkbox(&mut self.open_after_mount, "Open in Explorer");
 
+                let selected_target = self.selected_target.and_then(|i| self.targets.get(i));
+                let already_mounted = selected_target
+                    .and_then(|t| self.mounted_drive_for(t))
+                    .map(str::to_string);
                 let can_mount = self.winfsp_ok
-                    && self
-                        .selected_target
-                        .and_then(|i| self.targets.get(i))
-                        .is_some_and(|t| t.fs_kind != FsKind::Unknown);
+                    && already_mounted.is_none()
+                    && selected_target.is_some_and(|t| t.fs_kind != FsKind::Unknown);
+                let btn_label = match &already_mounted {
+                    Some(d) => format!("Already Mounted ({d})"),
+                    None => "Mount Selected".into(),
+                };
                 if ui
-                    .add_enabled(can_mount, egui::Button::new("Mount Selected"))
+                    .add_enabled(can_mount, egui::Button::new(btn_label))
                     .clicked()
                 {
                     self.try_mount_selected(None);
@@ -710,9 +834,14 @@ impl eframe::App for CrossDiskApp {
                         ui.label(&m.label);
                         ui.label(if m.read_only { "RO" } else { "RW" });
                         ui.label(&m.source_desc);
-                        if ui.button("Unmount").clicked() {
-                            unmount_idx = Some(i);
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Open").clicked() {
+                                open_url_in_browser(&format!("{}\\", m.drive));
+                            }
+                            if ui.button("Unmount").clicked() {
+                                unmount_idx = Some(i);
+                            }
+                        });
                         ui.end_row();
                     }
                 });

@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -21,6 +21,9 @@ use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
+use windows_sys::Win32::UI::Shell::{
+    SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNF_FLUSHNOWAIT, SHCNF_PATHW, SHChangeNotify,
+};
 
 #[derive(Clone, Debug)]
 pub struct MountRequest {
@@ -45,10 +48,48 @@ pub struct ManagedMount {
     pub read_only: bool,
     pub volatile_cache: bool,
     pub source_desc: String,
+    pub target_key: String,
     pub notes: String,
     pub port: u16,
     pub token: String,
     pub pid: u32,
+}
+
+pub fn canonical_target_key(
+    is_disk: bool,
+    target: &str,
+    part_offset: Option<u64>,
+    part_len: u64,
+) -> String {
+    let off = part_offset.unwrap_or(0);
+    if is_disk {
+        format!("disk:{}:{off}:{part_len}", target.trim())
+    } else {
+        format!(
+            "image:{}:{off}:{part_len}",
+            target.trim().to_ascii_lowercase()
+        )
+    }
+}
+
+pub fn notify_shell_drive(drive: &str, added: bool) {
+    let Some(ch) = drive_letter_tag(drive) else {
+        return;
+    };
+    let root_w: Vec<u16> = format!("{ch}:\\\0").encode_utf16().collect();
+    let event = if added {
+        SHCNE_DRIVEADD
+    } else {
+        SHCNE_DRIVEREMOVED
+    };
+    unsafe {
+        SHChangeNotify(
+            event as i32,
+            SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+            root_w.as_ptr().cast(),
+            null(),
+        );
+    }
 }
 
 pub fn app_data_root() -> PathBuf {
@@ -140,7 +181,7 @@ fn fs_kind_from_str(s: &str) -> Option<FsKind> {
 
 pub fn serialize_mount_state(m: &ManagedMount) -> String {
     format!(
-        "pid={}\nport={}\ntoken={}\ndrive={}\nfs_name={}\nlabel_hex={}\nread_only={}\nvolatile_cache={}\nsource_hex={}\nnotes_hex={}\n",
+        "pid={}\nport={}\ntoken={}\ndrive={}\nfs_name={}\nlabel_hex={}\nread_only={}\nvolatile_cache={}\nsource_hex={}\ntarget_key_hex={}\nnotes_hex={}\n",
         m.pid,
         m.port,
         m.token,
@@ -150,6 +191,7 @@ pub fn serialize_mount_state(m: &ManagedMount) -> String {
         u8::from(m.read_only),
         u8::from(m.volatile_cache),
         encode_hex(m.source_desc.as_bytes()),
+        encode_hex(m.target_key.as_bytes()),
         encode_hex(m.notes.as_bytes()),
     )
 }
@@ -176,6 +218,7 @@ pub fn parse_mount_state(text: &str) -> Result<ManagedMount, String> {
     let read_only = get("read_only")? == "1";
     let volatile_cache = map.get("volatile_cache").copied() == Some("1");
     let source_desc = decode_hex_string(get("source_hex")?)?;
+    let target_key = decode_hex_string(map.get("target_key_hex").copied().unwrap_or(""))?;
     let notes = decode_hex_string(map.get("notes_hex").copied().unwrap_or(""))?;
     Ok(ManagedMount {
         drive,
@@ -184,6 +227,7 @@ pub fn parse_mount_state(text: &str) -> Result<ManagedMount, String> {
         read_only,
         volatile_cache,
         source_desc,
+        target_key,
         notes,
         port,
         token,
@@ -506,11 +550,13 @@ pub fn run_mount_worker() -> ! {
         Ok(h) => h,
         Err(e) => emit_worker_error(&format!("WinFsp mount failed on {drive}: {e}")),
     };
+    notify_shell_drive(&drive, true);
 
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) => {
             let _ = handle.unmount();
+            notify_shell_drive(&drive, false);
             emit_worker_error(&format!("Worker IPC bind failed: {e}"));
         }
     };
@@ -518,6 +564,8 @@ pub fn run_mount_worker() -> ! {
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
     let pid = std::process::id();
     let token = generate_worker_token(pid, port);
+    let target_key =
+        canonical_target_key(kind == "disk", &target, has_part.then_some(part_offset), part_len);
 
     let state = ManagedMount {
         drive: drive.clone(),
@@ -526,6 +574,7 @@ pub fn run_mount_worker() -> ! {
         read_only: vol.read_only,
         volatile_cache,
         source_desc,
+        target_key,
         notes: vol.notes.unwrap_or_default(),
         port,
         token: token.clone(),
@@ -535,6 +584,7 @@ pub fn run_mount_worker() -> ! {
     let mdir = mounts_dir();
     if let Err(e) = save_mount_state_atomic(&mdir, &state) {
         let _ = handle.unmount();
+        notify_shell_drive(&drive, false);
         emit_worker_error(&format!("Write mount state failed: {e}"));
     }
 
@@ -571,6 +621,7 @@ pub fn run_mount_worker() -> ! {
                 {
                     let _ = fs::remove_file(&state_file);
                     let res = handle.take().map(|h| h.unmount()).unwrap_or(Ok(()));
+                    notify_shell_drive(&drive, false);
                     match res {
                         Ok(()) => {
                             let _ = stream.write_all(b"OK\n");
@@ -592,6 +643,7 @@ pub fn run_mount_worker() -> ! {
             if let Some(h) = handle.take() {
                 let _ = h.unmount();
             }
+            notify_shell_drive(&drive, false);
             std::process::exit(0);
         }
 
@@ -612,6 +664,7 @@ mod tests {
             read_only: false,
             volatile_cache: true,
             source_desc: "Disk 1 (GPT #2)".into(),
+            target_key: canonical_target_key(true, "1", Some(537_919_488), 500_000_000_000),
             notes: "Note with = and \n newline".into(),
             port: 54321,
             token: "0123456789abcdef0123456789abcdef".into(),
