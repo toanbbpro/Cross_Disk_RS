@@ -412,7 +412,7 @@ impl CrossDiskApp {
             false
         } else {
             match target.fs_kind {
-                FsKind::Apfs => self.mount_rw && self.experimental_apfs_rw,
+                FsKind::Apfs => self.experimental_apfs_rw,
                 _ => self.mount_rw,
             }
         };
@@ -665,9 +665,12 @@ impl eframe::App for CrossDiskApp {
             ui.separator();
             ui.label(egui::RichText::new("Detected Disks & Partitions").strong());
 
+            let targets_height = (ui.available_height() * 0.52).clamp(280.0, 520.0);
             egui::ScrollArea::vertical()
                 .id_salt("targets_scroll")
-                .max_height(230.0)
+                .min_scrolled_height(targets_height)
+                .max_height(targets_height)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
                     for (i, t) in self.targets.iter().enumerate() {
@@ -701,14 +704,32 @@ impl eframe::App for CrossDiskApp {
                             .id_salt(("disk_group", g_idx))
                             .default_open(true)
                             .show(ui, |ui| {
+                                const COL_PART: f32 = 76.0;
+                                const COL_SIZE: f32 = 88.0;
+                                const COL_FS: f32 = 74.0;
+                                const COL_NAME: f32 = 230.0;
+                                let fixed_cell = |ui: &mut egui::Ui, w: f32, text: egui::RichText| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(w, 18.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(egui::Label::new(text).truncate());
+                                        },
+                                    );
+                                };
+
                                 egui::Grid::new(("targets_grid", g_idx))
                                     .striped(true)
-                                    .min_col_width(70.0)
+                                    .spacing([8.0, 4.0])
                                     .show(ui, |ui| {
-                                        ui.strong("Part");
-                                        ui.strong("Size");
-                                        ui.strong("FS");
-                                        ui.strong("Label / Name");
+                                        fixed_cell(ui, COL_PART, egui::RichText::new("Part").strong());
+                                        fixed_cell(ui, COL_SIZE, egui::RichText::new("Size").strong());
+                                        fixed_cell(ui, COL_FS, egui::RichText::new("FS").strong());
+                                        fixed_cell(
+                                            ui,
+                                            COL_NAME,
+                                            egui::RichText::new("Label / Name").strong(),
+                                        );
                                         ui.strong("Status / Notes");
                                         ui.end_row();
 
@@ -724,23 +745,60 @@ impl eframe::App for CrossDiskApp {
                                             };
 
                                             if !recognized {
-                                                ui.weak(&t.scheme_label);
-                                                ui.weak(format_size(t.part_len));
-                                                ui.weak(t.fs_kind.as_str());
-                                                ui.weak(name_display);
+                                                fixed_cell(
+                                                    ui,
+                                                    COL_PART,
+                                                    egui::RichText::new(&t.scheme_label).weak(),
+                                                );
+                                                fixed_cell(
+                                                    ui,
+                                                    COL_SIZE,
+                                                    egui::RichText::new(format_size(t.part_len))
+                                                        .weak(),
+                                                );
+                                                fixed_cell(
+                                                    ui,
+                                                    COL_FS,
+                                                    egui::RichText::new(t.fs_kind.as_str()).weak(),
+                                                );
+                                                fixed_cell(
+                                                    ui,
+                                                    COL_NAME,
+                                                    egui::RichText::new(name_display).weak(),
+                                                );
                                                 ui.weak(&t.notes);
                                                 ui.end_row();
                                                 continue;
                                             }
 
                                             let selected = self.selected_target == Some(i);
-                                            if ui.selectable_label(selected, &t.scheme_label).clicked()
-                                            {
-                                                self.selected_target = Some(i);
-                                            }
-                                            ui.label(format_size(t.part_len));
-                                            ui.label(t.fs_kind.as_str());
-                                            ui.label(name_display);
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(COL_PART, 18.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .selectable_label(selected, &t.scheme_label)
+                                                        .clicked()
+                                                    {
+                                                        self.selected_target = Some(i);
+                                                    }
+                                                },
+                                            );
+                                            fixed_cell(
+                                                ui,
+                                                COL_SIZE,
+                                                egui::RichText::new(format_size(t.part_len)),
+                                            );
+                                            fixed_cell(
+                                                ui,
+                                                COL_FS,
+                                                egui::RichText::new(t.fs_kind.as_str()),
+                                            );
+                                            fixed_cell(
+                                                ui,
+                                                COL_NAME,
+                                                egui::RichText::new(name_display),
+                                            );
 
                                             let mut flags = Vec::new();
                                             if let Some(d) = &mounted_at {
@@ -788,15 +846,39 @@ impl eframe::App for CrossDiskApp {
                             ui.selectable_value(&mut self.selected_drive, d.clone(), d);
                         }
                     });
-                ui.checkbox(&mut self.mount_rw, "Read-Write (Journaled Ext/HFS+)");
-                ui.checkbox(&mut self.experimental_apfs_rw, "Experimental APFS RW");
-                ui.checkbox(
-                    &mut self.allow_unjournaled_rw,
-                    "Allow legacy unjournaled RW (Ext2 / HFS+ no-journal)",
-                );
-                ui.checkbox(&mut self.open_after_mount, "Open in Explorer");
 
                 let selected_target = self.selected_target.and_then(|i| self.targets.get(i));
+                if let Some(t) = selected_target {
+                    match t.fs_kind {
+                        FsKind::Apfs => {
+                            if t.read_only_protected {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(230, 170, 90),
+                                    "Read-Only (Time Machine / Snapshot protected)",
+                                );
+                            } else if t.encrypted {
+                                ui.weak("Read-Only (Encrypted APFS)");
+                            } else {
+                                ui.checkbox(
+                                    &mut self.experimental_apfs_rw,
+                                    "Experimental APFS RW",
+                                );
+                            }
+                        }
+                        FsKind::Unknown => {}
+                        _ => {
+                            ui.checkbox(&mut self.mount_rw, "Read-Write");
+                            if t.unjournaled && self.mount_rw {
+                                ui.checkbox(
+                                    &mut self.allow_unjournaled_rw,
+                                    "Allow unjournaled RW (power-loss risk)",
+                                );
+                            }
+                        }
+                    }
+                }
+                ui.checkbox(&mut self.open_after_mount, "Open in Explorer");
+
                 let already_mounted = selected_target
                     .and_then(|t| self.mounted_drive_for(t))
                     .map(str::to_string);
@@ -850,15 +932,22 @@ impl eframe::App for CrossDiskApp {
             }
 
             ui.separator();
-            ui.label(egui::RichText::new("Log").strong());
-            egui::ScrollArea::vertical()
-                .id_salt("log_scroll")
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.monospace(line);
-                    }
-                });
+            egui::CollapsingHeader::new(
+                egui::RichText::new(format!("Log ({})", self.logs.len())).strong(),
+            )
+            .id_salt("log_section")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("log_scroll")
+                    .max_height(100.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.logs {
+                            ui.monospace(line);
+                        }
+                    });
+            });
         });
 
         let mut modal_action = None;
