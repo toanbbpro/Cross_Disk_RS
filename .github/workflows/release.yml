@@ -103,3 +103,74 @@ jobs:
           files: release_assets/*.msi
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  winget:
+    name: Submit WinGet Update (${{ github.ref_name }})
+    needs: release
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    env:
+      HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Update WinGet manifest via wingetcreate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ($env:HAS_WINGET_TOKEN -ne "true") {
+            Write-Host "WINGET_TOKEN secret is not configured; skipping WinGet submission."
+            return
+          }
+
+          $tag = $env:GITHUB_REF_NAME
+          $verClean = ($tag.TrimStart('v', 'V') -split '[-+]')[0]
+          if ($verClean -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Host "Tag $tag is not a standard X.Y.Z release; skipping WinGet update."
+            return
+          }
+
+          $headers = @{
+            "User-Agent" = "CrossDiskRS-Release"
+            "Authorization" = "Bearer $env:WINGET_TOKEN"
+          }
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/t/ToanBB/CrossDiskRS" -Headers $headers | Out-Null
+          } catch {
+            if ($_.Exception.Response -and ([int]$_.Exception.Response.StatusCode -eq 404)) {
+              Write-Host "ToanBB.CrossDiskRS is not yet in microsoft/winget-pkgs (waiting for initial PR #506937 merge). Skipping automatic update."
+              return
+            }
+            throw
+          }
+
+          $msiUrl = "https://github.com/toanbbpro/Cross_Disk_RS/releases/download/$tag/CrossDiskRS-$tag-x64.msi"
+          for ($i = 0; $i -lt 5; $i++) {
+            try {
+              $head = Invoke-WebRequest -Uri $msiUrl -Method Head -UseBasicParsing
+              if ($head.StatusCode -eq 200) { break }
+            } catch {
+              Start-Sleep -Seconds 3
+            }
+          }
+
+          $wcExe = Join-Path $env:RUNNER_TEMP "wingetcreate.exe"
+          Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile $wcExe -UseBasicParsing
+
+          $notesUrl = "https://github.com/toanbbpro/Cross_Disk_RS/releases/tag/$tag"
+          $relDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd")
+
+          & $wcExe update `
+            --version $verClean `
+            --urls $msiUrl `
+            --release-notes-url $notesUrl `
+            --release-date $relDate `
+            --prtitle "Update package: ToanBB.CrossDiskRS version $verClean" `
+            --submit `
+            --no-open `
+            --token $env:WINGET_TOKEN `
+            ToanBB.CrossDiskRS
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate update failed with exit code $LASTEXITCODE"
+          }
