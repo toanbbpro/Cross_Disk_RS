@@ -91,13 +91,13 @@ pub fn mount(fs: Arc<dyn Filesystem>, drive: &str) -> Result<MountHandle> {
         .sector_size(512)
         .sectors_per_allocation_unit((vol.block_size / 512).max(1) as u16)
         .max_component_length(255)
-        .file_info_timeout(1000)
+        .file_info_timeout(5000)
         .case_sensitive_search(vol.case_sensitive)
         .case_preserved_names(true)
         .unicode_on_disk(true)
         .persistent_acls(false)
         .read_only_volume(vol.read_only)
-        .post_cleanup_when_modified_only(true)
+        .post_cleanup_when_modified_only(false)
         .flush_and_purge_on_cleanup(true)
         .filesystem_name(format!("CrossDisk-{}", vol.fs_name));
 

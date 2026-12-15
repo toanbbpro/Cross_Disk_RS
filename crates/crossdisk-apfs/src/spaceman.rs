@@ -314,7 +314,15 @@ impl Spaceman {
             }
             let mut run = 0u32;
             let mut run_start = 0u32;
-            for bit in 0..ch.block_count {
+            let mut bit = 0u32;
+            while bit < ch.block_count {
+                if run == 0 && (bit & 7) == 0 && bit + 8 <= ch.block_count {
+                    let byte = ch.bitmap[(bit / 8) as usize];
+                    if byte == 0xFF {
+                        bit += 8;
+                        continue;
+                    }
+                }
                 let byte = ch.bitmap[(bit / 8) as usize];
                 let used = (byte & (1 << (bit % 8))) != 0;
                 if used {
@@ -335,6 +343,7 @@ impl Spaceman {
                         return Ok(ch.addr + run_start as u64);
                     }
                 }
+                bit += 1;
             }
         }
         Err(Error::NoSpace)
@@ -463,9 +472,16 @@ impl Spaceman {
             if !ch.dirty {
                 continue;
             }
-            let used_bits: u32 = (0..ch.block_count)
-                .filter(|&b| (ch.bitmap[(b / 8) as usize] & (1 << (b % 8))) != 0)
-                .count() as u32;
+            let full_bytes = (ch.block_count / 8) as usize;
+            let mut used_bits: u32 = ch.bitmap[..full_bytes]
+                .iter()
+                .map(|b| b.count_ones())
+                .sum();
+            for b in (full_bytes as u32 * 8)..ch.block_count {
+                if (ch.bitmap[(b / 8) as usize] & (1 << (b % 8))) != 0 {
+                    used_bits += 1;
+                }
+            }
             ch.free_count = ch.block_count - used_bits;
             ch.xid = xid;
             self.cibs[ch.cib_idx].dirty = true;

@@ -23,7 +23,6 @@ use windows_sys::Win32::System::Ioctl::{
 };
 
 const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
-const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
 use crate::block::{BlockDevice, sector_aligned_read, sector_aligned_write};
 use crate::error::{Error, Result};
@@ -83,11 +82,7 @@ impl WindowsDiskDevice {
         } else {
             GENERIC_READ
         };
-        let flags = if writable {
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH
-        } else {
-            FILE_ATTRIBUTE_NORMAL
-        };
+        let flags = FILE_ATTRIBUTE_NORMAL;
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),

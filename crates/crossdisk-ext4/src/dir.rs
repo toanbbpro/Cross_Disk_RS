@@ -145,6 +145,96 @@ pub fn parse_dir_block_entries(
     Ok(out)
 }
 
+pub fn find_entry_in_block(
+    sb: &Superblock,
+    dir_ino: u32,
+    dir_gen: u32,
+    blk_idx: u32,
+    has_htree: bool,
+    blk: &[u8],
+    target_name: &str,
+) -> Result<Option<(u32, u8)>> {
+    verify_leaf_dir_block(sb, dir_ino, dir_gen, blk_idx, has_htree, blk)?;
+    let limit = if !is_dx_block(blk, blk_idx, has_htree) {
+        blk.len() - tail_len(sb)
+    } else {
+        blk.len()
+    };
+
+    let target_bytes = target_name.as_bytes();
+    let mut off = 0usize;
+    let mut seen = 0usize;
+    while off + 8 <= limit {
+        if is_dir_tail_entry(blk, off, sb) {
+            break;
+        }
+        let ino = le_u32(blk, off);
+        let rec_len = le_u16(blk, off + 4) as usize;
+        let name_len = blk[off + 6] as usize;
+        let file_type = blk[off + 7];
+        if rec_len < 8 || off + rec_len > blk.len() {
+            return Err(Error::Corrupt(format!(
+                "corrupt rec_len {rec_len} in dir {dir_ino} at {off}"
+            )));
+        }
+        if ino != 0 && name_len > 0 && off + 8 + name_len <= off + rec_len {
+            if name_len == target_bytes.len() && &blk[off + 8..off + 8 + name_len] == target_bytes {
+                return Ok(Some((ino, file_type)));
+            }
+            seen += 1;
+        }
+        off += rec_len;
+        if has_htree && blk_idx == 0 && seen >= 2 {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+pub fn block_has_any_non_dot_entry(
+    sb: &Superblock,
+    dir_ino: u32,
+    dir_gen: u32,
+    blk_idx: u32,
+    has_htree: bool,
+    blk: &[u8],
+) -> Result<bool> {
+    verify_leaf_dir_block(sb, dir_ino, dir_gen, blk_idx, has_htree, blk)?;
+    let limit = if !is_dx_block(blk, blk_idx, has_htree) {
+        blk.len() - tail_len(sb)
+    } else {
+        blk.len()
+    };
+
+    let mut off = 0usize;
+    let mut seen = 0usize;
+    while off + 8 <= limit {
+        if is_dir_tail_entry(blk, off, sb) {
+            break;
+        }
+        let ino = le_u32(blk, off);
+        let rec_len = le_u16(blk, off + 4) as usize;
+        let name_len = blk[off + 6] as usize;
+        if rec_len < 8 || off + rec_len > blk.len() {
+            return Err(Error::Corrupt(format!(
+                "corrupt rec_len {rec_len} in dir {dir_ino} at {off}"
+            )));
+        }
+        if ino != 0 && name_len > 0 && off + 8 + name_len <= off + rec_len {
+            let name = &blk[off + 8..off + 8 + name_len];
+            if name != b"." && name != b".." {
+                return Ok(true);
+            }
+            seen += 1;
+        }
+        off += rec_len;
+        if has_htree && blk_idx == 0 && seen >= 2 {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 pub fn init_new_dir_block(sb: &Superblock, self_ino: u32, parent_ino: u32, self_gen: u32) -> Vec<u8> {
     let bs = sb.block_size as usize;
     let mut blk = vec![0u8; bs];
@@ -336,4 +426,43 @@ pub fn update_dotdot_in_block(
         off += rec_len;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_sb() -> Superblock {
+        let mut raw = [0u8; 1024];
+        raw[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+        raw[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes()); // 4096
+        raw[0x20..0x24].copy_from_slice(&32768u32.to_le_bytes());
+        raw[0x28..0x2C].copy_from_slice(&8192u32.to_le_bytes());
+        raw[0x60..0x64].copy_from_slice(&0x0002u32.to_le_bytes()); // INCOMPAT_FILETYPE
+        Superblock::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn dir_streaming_find_and_empty_check() {
+        let sb = test_sb();
+        let mut blk = init_new_dir_block(&sb, 2, 2, 1);
+        assert!(!block_has_any_non_dot_entry(&sb, 2, 1, 0, false, &blk).unwrap());
+        assert_eq!(
+            find_entry_in_block(&sb, 2, 1, 0, false, &blk, "alpha.txt").unwrap(),
+            None
+        );
+
+        assert!(try_insert_in_block(&sb, 2, 1, &mut blk, 12, FT_REG_FILE, "alpha.txt").unwrap());
+        assert!(block_has_any_non_dot_entry(&sb, 2, 1, 0, false, &blk).unwrap());
+        assert_eq!(
+            find_entry_in_block(&sb, 2, 1, 0, false, &blk, "alpha.txt").unwrap(),
+            Some((12, FT_REG_FILE))
+        );
+
+        assert_eq!(
+            remove_from_block(&sb, 2, 1, &mut blk, "alpha.txt").unwrap(),
+            Some((12, FT_REG_FILE))
+        );
+        assert!(!block_has_any_non_dot_entry(&sb, 2, 1, 0, false, &blk).unwrap());
+    }
 }

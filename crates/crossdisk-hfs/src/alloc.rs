@@ -66,6 +66,13 @@ impl HfsAllocator {
             };
             let mut b = from;
             while b < to {
+                if (b & 7) == 0 && b + 8 <= to {
+                    let byte_idx = (b / 8) as usize;
+                    if byte_idx < self.bitmap.len() && self.bitmap[byte_idx] == 0xFF {
+                        b += 8;
+                        continue;
+                    }
+                }
                 if self.is_used(b) {
                     b += 1;
                     continue;

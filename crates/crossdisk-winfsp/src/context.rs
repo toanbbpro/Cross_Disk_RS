@@ -46,27 +46,51 @@ pub struct CrossDiskFileContext {
     pub path: Mutex<String>,
     pub is_dir: bool,
     pub delete_on_close: AtomicBool,
+    pub dirty: AtomicBool,
     pub dir_buffer: DirBuffer,
+}
+
+#[derive(Clone, Copy)]
+struct PathEntry {
+    node_id: NodeId,
+    parent_id: NodeId,
 }
 
 pub struct CrossDiskContext {
     pub fs: Arc<dyn Filesystem>,
     read_only: bool,
+    case_sensitive: bool,
     permissive_sd: Vec<u8>,
-    path_cache: RwLock<HashMap<String, NodeId>>,
+    path_cache: RwLock<HashMap<String, PathEntry>>,
 }
 
 impl CrossDiskContext {
     pub fn new(fs: Arc<dyn Filesystem>) -> Self {
         let vol = fs.volume();
         let permissive_sd = build_permissive_sd();
+        let root = fs.root();
         let mut cache = HashMap::new();
-        cache.insert("\\".to_string(), fs.root());
+        cache.insert(
+            "\\".to_string(),
+            PathEntry {
+                node_id: root,
+                parent_id: root,
+            },
+        );
         Self {
             fs,
             read_only: vol.read_only,
+            case_sensitive: vol.case_sensitive,
             permissive_sd,
             path_cache: RwLock::new(cache),
+        }
+    }
+
+    fn cache_key(&self, norm_path: &str) -> String {
+        if self.case_sensitive {
+            norm_path.to_string()
+        } else {
+            norm_path.to_lowercase()
         }
     }
 
@@ -77,6 +101,12 @@ impl CrossDiskContext {
             return Ok((root, root, "\\".to_string()));
         }
 
+        let full_key = self.cache_key(&norm);
+        if let Some(hit) = self.path_cache.read().unwrap().get(&full_key).copied() {
+            let leaf = norm.rsplit('\\').next().unwrap_or("").to_string();
+            return Ok((hit.node_id, hit.parent_id, leaf));
+        }
+
         let parts: Vec<&str> = norm
             .trim_start_matches('\\')
             .split('\\')
@@ -87,21 +117,56 @@ impl CrossDiskContext {
             return Ok((root, root, "\\".to_string()));
         }
 
-        // Fast path if parent + full path cached? Check cache for full path first,
-        // still need parent_id for delete/rename.
         let mut cur = self.fs.root();
         let mut parent = cur;
-        let mut prefix = String::new();
-        for comp in &parts {
+        let mut prefix = String::with_capacity(norm.len());
+        let mut start_idx = 0usize;
+        {
+            let cache = self.path_cache.read().unwrap();
+            for (i, comp) in parts.iter().enumerate() {
+                prefix.push('\\');
+                prefix.push_str(comp);
+                let k = self.cache_key(&prefix);
+                if let Some(entry) = cache.get(&k).copied() {
+                    parent = entry.parent_id;
+                    cur = entry.node_id;
+                    start_idx = i + 1;
+                } else {
+                    prefix.truncate(prefix.len() - comp.len() - 1);
+                    break;
+                }
+            }
+        }
+
+        let mut newly_resolved = Vec::new();
+        for comp in &parts[start_idx..] {
             prefix.push('\\');
             prefix.push_str(comp);
             parent = cur;
-            let cached = self.path_cache.read().unwrap().get(&prefix).copied();
-            if let Some(id) = cached {
-                cur = id;
-            } else {
-                cur = self.fs.lookup(cur, comp).map_err(map_err)?;
-                self.path_cache.write().unwrap().insert(prefix.clone(), cur);
+            cur = self.fs.lookup(cur, comp).map_err(map_err)?;
+            newly_resolved.push((
+                self.cache_key(&prefix),
+                PathEntry {
+                    node_id: cur,
+                    parent_id: parent,
+                },
+            ));
+        }
+        if !newly_resolved.is_empty() {
+            let mut cache = self.path_cache.write().unwrap();
+            if cache.len() + newly_resolved.len() > 65_536 {
+                let root = self.fs.root();
+                cache.clear();
+                cache.insert(
+                    "\\".to_string(),
+                    PathEntry {
+                        node_id: root,
+                        parent_id: root,
+                    },
+                );
+            }
+            for (k, v) in newly_resolved {
+                cache.insert(k, v);
             }
         }
         let leaf = parts.last().unwrap().to_string();
@@ -110,34 +175,45 @@ impl CrossDiskContext {
 
     fn resolve_parent(&self, win_path: &str) -> Result<(NodeId, String, String), FspError> {
         let norm = normalize_win_path(win_path);
-        let parts: Vec<&str> = norm
-            .trim_start_matches('\\')
-            .split('\\')
-            .filter(|s| !s.is_empty())
-            .collect();
-        if parts.is_empty() {
+        let Some((parent_path, leaf)) = norm.rsplit_once('\\') else {
+            return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_INVALID));
+        };
+        if leaf.is_empty() {
             return Err(FspError::NTSTATUS(STATUS_OBJECT_NAME_INVALID));
         }
-        let mut cur = self.fs.root();
-        let mut prefix = String::new();
-        for comp in &parts[..parts.len() - 1] {
-            prefix.push('\\');
-            prefix.push_str(comp);
-            let cached = self.path_cache.read().unwrap().get(&prefix).copied();
-            if let Some(id) = cached {
-                cur = id;
-            } else {
-                cur = self.fs.lookup(cur, comp).map_err(map_err)?;
-                self.path_cache.write().unwrap().insert(prefix.clone(), cur);
-            }
-        }
-        Ok((cur, parts.last().unwrap().to_string(), norm))
+        let parent_id = if parent_path.is_empty() {
+            self.fs.root()
+        } else {
+            self.resolve_path(parent_path)?.0
+        };
+        Ok((parent_id, leaf.to_string(), norm))
     }
 
-    fn invalidate_cache(&self) {
+    fn cache_insert(&self, norm_path: &str, node_id: NodeId, parent_id: NodeId) {
+        let key = self.cache_key(norm_path);
         let mut cache = self.path_cache.write().unwrap();
-        cache.clear();
-        cache.insert("\\".to_string(), self.fs.root());
+        if cache.len() >= 65_536 {
+            let root = self.fs.root();
+            cache.clear();
+            cache.insert(
+                "\\".to_string(),
+                PathEntry {
+                    node_id: root,
+                    parent_id: root,
+                },
+            );
+        }
+        cache.insert(key, PathEntry { node_id, parent_id });
+    }
+
+    fn cache_remove(&self, norm_path: &str, is_dir: bool) {
+        let key = self.cache_key(norm_path);
+        let mut cache = self.path_cache.write().unwrap();
+        cache.remove(&key);
+        if is_dir && key != "\\" {
+            let prefix = format!("{key}\\");
+            cache.retain(|k, _| !k.starts_with(&prefix));
+        }
     }
 
     fn fill_file_info(&self, attr: &Attr, fi: &mut FileInfo) {
@@ -220,6 +296,7 @@ impl FileSystemContext for CrossDiskContext {
             path: Mutex::new(norm),
             is_dir,
             delete_on_close: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
             dir_buffer: DirBuffer::new(),
         })
     }
@@ -250,10 +327,7 @@ impl FileSystemContext for CrossDiskContext {
             NodeKind::File
         };
         let node_id = self.fs.create(parent_id, &leaf, kind).map_err(map_err)?;
-        self.invalidate_cache();
-        if is_dir && !self.read_only && !self.fs.is_disconnected() {
-            let _ = self.fs.flush();
-        }
+        self.cache_insert(&norm, node_id, parent_id);
         let attr = self.fs.getattr(node_id).map_err(map_err)?;
         self.fill_file_info(&attr, file_info.as_mut());
         Ok(CrossDiskFileContext {
@@ -263,6 +337,7 @@ impl FileSystemContext for CrossDiskContext {
             path: Mutex::new(norm),
             is_dir,
             delete_on_close: AtomicBool::new(false),
+            dirty: AtomicBool::new(true),
             dir_buffer: DirBuffer::new(),
         })
     }
@@ -273,13 +348,18 @@ impl FileSystemContext for CrossDiskContext {
                 return;
             }
             let name = context.name.lock().unwrap().clone();
+            let path = context.path.lock().unwrap().clone();
             if context.node_id != self.fs.root() {
                 let parent_id = context.parent_id.load(Ordering::Acquire);
                 let _ = self.fs.remove(parent_id, &name);
-                self.invalidate_cache();
+                self.cache_remove(&path, context.is_dir);
+                context.dirty.store(true, Ordering::Release);
             }
         }
-        if !self.read_only && !self.fs.is_disconnected() {
+        if !self.read_only
+            && context.dirty.swap(false, Ordering::AcqRel)
+            && !self.fs.is_disconnected()
+        {
             let _ = self.fs.flush();
         }
     }
@@ -330,6 +410,7 @@ impl FileSystemContext for CrossDiskContext {
             return Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED));
         }
         self.fs.set_len(context.node_id, 0).map_err(map_err)?;
+        context.dirty.store(true, Ordering::Release);
         let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
         self.fill_file_info(&attr, file_info);
         Ok(())
@@ -393,13 +474,13 @@ impl FileSystemContext for CrossDiskContext {
         self.fs
             .rename(src_parent, &src_leaf, dst_parent, &dst_leaf, replace_if_exists)
             .map_err(map_err)?;
+        let src_norm = normalize_win_path(&src_s);
+        self.cache_remove(&src_norm, context.is_dir);
+        self.cache_insert(&dst_norm, context.node_id, dst_parent);
         context.parent_id.store(dst_parent, Ordering::Release);
         *context.name.lock().unwrap() = dst_leaf;
         *context.path.lock().unwrap() = dst_norm;
-        self.invalidate_cache();
-        if !self.read_only && !self.fs.is_disconnected() {
-            let _ = self.fs.flush();
-        }
+        context.dirty.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -423,9 +504,7 @@ impl FileSystemContext for CrossDiskContext {
             btime_ns: filetime_to_unix_ns(creation_time),
         };
         self.fs.set_times(context.node_id, times).map_err(map_err)?;
-        if !self.read_only && !self.fs.is_disconnected() {
-            let _ = self.fs.flush();
-        }
+        context.dirty.store(true, Ordering::Release);
         let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
         self.fill_file_info(&attr, file_info);
         Ok(())
@@ -444,12 +523,14 @@ impl FileSystemContext for CrossDiskContext {
             return Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED));
         }
         if delete_file && context.is_dir {
-            let entries = self.fs.readdir(context.node_id).map_err(map_err)?;
-            if entries.iter().any(|e| e.name != "." && e.name != "..") {
+            if !self.fs.is_dir_empty(context.node_id).map_err(map_err)? {
                 return Err(FspError::NTSTATUS(STATUS_DIRECTORY_NOT_EMPTY));
             }
         }
         context.delete_on_close.store(delete_file, Ordering::Release);
+        if delete_file {
+            context.dirty.store(true, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -463,13 +544,15 @@ impl FileSystemContext for CrossDiskContext {
         if self.read_only {
             return Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
         if set_allocation_size {
+            let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
             if new_size < attr.size {
                 self.fs.set_len(context.node_id, new_size).map_err(map_err)?;
+                context.dirty.store(true, Ordering::Release);
             }
         } else {
             self.fs.set_len(context.node_id, new_size).map_err(map_err)?;
+            context.dirty.store(true, Ordering::Release);
         }
         let updated = self.fs.getattr(context.node_id).map_err(map_err)?;
         self.fill_file_info(&updated, file_info);
@@ -503,23 +586,29 @@ impl FileSystemContext for CrossDiskContext {
         if self.read_only {
             return Err(FspError::NTSTATUS(STATUS_MEDIA_WRITE_PROTECTED));
         }
-        let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
-        let write_off = if write_to_eof { attr.size } else { offset };
-        let slice = if constrained_io {
-            if write_off >= attr.size {
-                self.fill_file_info(&attr, file_info);
-                return Ok(0);
-            }
-            let max_len = (attr.size - write_off).min(buffer.len() as u64) as usize;
-            &buffer[..max_len]
+        let (write_off, slice) = if write_to_eof || constrained_io {
+            let attr = self.fs.getattr(context.node_id).map_err(map_err)?;
+            let w_off = if write_to_eof { attr.size } else { offset };
+            let sl = if constrained_io {
+                if w_off >= attr.size {
+                    self.fill_file_info(&attr, file_info);
+                    return Ok(0);
+                }
+                let max_len = (attr.size - w_off).min(buffer.len() as u64) as usize;
+                &buffer[..max_len]
+            } else {
+                buffer
+            };
+            (w_off, sl)
         } else {
-            buffer
+            (offset, buffer)
         };
 
         let n = self
             .fs
             .write(context.node_id, write_off, slice)
             .map_err(map_err)?;
+        context.dirty.store(true, Ordering::Release);
         let updated = self.fs.getattr(context.node_id).map_err(map_err)?;
         self.fill_file_info(&updated, file_info);
         Ok(n as u32)

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crossdisk_core::{BlockDevice, Error, Result, read_exact_at, write_all_at};
@@ -24,6 +24,8 @@ pub struct TxnStore {
     pub journal_extents: Vec<u64>, // jblk -> physical fs block
     pub jsb: Option<JournalSuperblock>,
     pub crash_point: CrashPoint,
+    pub has_dirty_data: bool,
+    undo_meta: Option<HashMap<u64, Option<Vec<u8>>>>,
 }
 
 impl TxnStore {
@@ -40,6 +42,31 @@ impl TxnStore {
             journal_extents,
             jsb,
             crash_point: CrashPoint::None,
+            has_dirty_data: false,
+            undo_meta: None,
+        }
+    }
+
+    pub fn begin_undo(&mut self) {
+        self.undo_meta = Some(HashMap::new());
+    }
+
+    pub fn finish_undo(&mut self) {
+        self.undo_meta = None;
+    }
+
+    pub fn rollback_undo(&mut self) {
+        if let Some(undo) = self.undo_meta.take() {
+            for (pblk, prev) in undo {
+                match prev {
+                    Some(bytes) => {
+                        self.dirty_meta.insert(pblk, bytes);
+                    }
+                    None => {
+                        self.dirty_meta.remove(&pblk);
+                    }
+                }
+            }
         }
     }
 
@@ -62,14 +89,38 @@ impl TxnStore {
 
     pub fn stage_meta_block(&mut self, pblock: u64, data: Vec<u8>) {
         debug_assert_eq!(data.len(), self.block_size as usize);
+        if let Some(ref mut undo) = self.undo_meta {
+            undo.entry(pblock)
+                .or_insert_with(|| self.dirty_meta.get(&pblock).cloned());
+        }
         self.dirty_meta.insert(pblock, data);
+    }
+
+    pub fn remove_dirty_meta(&mut self, pblock: u64) {
+        if let Some(ref mut undo) = self.undo_meta {
+            undo.entry(pblock)
+                .or_insert_with(|| self.dirty_meta.get(&pblock).cloned());
+        }
+        self.dirty_meta.remove(&pblock);
     }
 
     pub fn write_data_block_in_place(&mut self, pblock: u64, data: &[u8]) -> Result<()> {
         debug_assert_eq!(data.len(), self.block_size as usize);
         // Never let a stale freed metadata block in dirty_meta shadow or clobber new file data.
-        self.dirty_meta.remove(&pblock);
+        self.remove_dirty_meta(pblock);
+        self.has_dirty_data = true;
         write_all_at(self.dev.as_ref(), pblock * self.block_size as u64, data)
+    }
+
+    pub fn write_data_blocks_contiguous(&mut self, start_pblock: u64, data: &[u8]) -> Result<()> {
+        let bs = self.block_size as usize;
+        debug_assert!(data.len().is_multiple_of(bs));
+        let count = (data.len() / bs) as u64;
+        for i in 0..count {
+            self.remove_dirty_meta(start_pblock + i);
+        }
+        self.has_dirty_data = true;
+        write_all_at(self.dev.as_ref(), start_pblock * self.block_size as u64, data)
     }
 
     pub fn should_auto_commit(&self) -> bool {
@@ -82,25 +133,32 @@ impl TxnStore {
     }
 
     /// Ordered-mode commit:
-    /// 1) Write JBD2 descriptor + metadata copies -> flush -> commit block -> flush
+    /// 1) Write JBD2 descriptor + metadata copies -> flush -> commit block
     /// 2) Set jsb.s_start = s_first + sb INCOMPAT_RECOVER -> flush
     /// 3) Write metadata blocks in place -> flush
     /// 4) Clear jsb.s_start = 0, advance s_sequence, clear sb INCOMPAT_RECOVER -> flush
     pub fn commit(&mut self, sb: &mut Superblock, sync_sb: bool) -> Result<()> {
+        self.undo_meta = None;
         let dirty = std::mem::take(&mut self.dirty_meta);
         if dirty.is_empty() && !sync_sb {
+            if self.has_dirty_data {
+                self.dev.flush()?;
+                self.has_dirty_data = false;
+            }
             return Ok(());
         }
 
-        // Ordered data barrier before persisting any metadata/superblock.
-        self.dev.flush()?;
+        // Ordered data barrier before persisting any metadata/superblock when data blocks were written.
+        if self.has_dirty_data {
+            self.dev.flush()?;
+            self.has_dirty_data = false;
+        }
 
         // Write directly if no journal (Ext2 with allow_unjournaled_rw) or superblock-only sync.
         if self.jsb.is_none() || dirty.is_empty() {
             if !dirty.is_empty() {
-                for (pblk, data) in dirty {
-                    write_all_at(self.dev.as_ref(), pblk * self.block_size as u64, &data)?;
-                }
+                let items: Vec<(u64, Vec<u8>)> = dirty.into_iter().collect();
+                write_coalesced_blocks(self.dev.as_ref(), self.block_size as u64, &items)?;
                 self.dev.flush()?;
             }
             if sync_sb {
@@ -126,11 +184,13 @@ impl TxnStore {
             let tid = jsb.sequence;
 
             // Step 1a: Write descriptor(s) + metadata blocks into journal starting at s_first.
+            let mut j_writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(batch.len() + 2);
             let mut jcur = jsb.first;
             for chunk in batch.chunks(max_per_desc) {
                 let desc_jblk = jcur;
                 jcur = jsb.next_jblk(jcur);
                 let mut tag_specs = Vec::with_capacity(chunk.len());
+                let mut data_writes: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunk.len());
                 for (fs_blk, data) in chunk {
                     let data_jblk = jcur;
                     jcur = jsb.next_jblk(jcur);
@@ -146,12 +206,16 @@ impl TxnStore {
                     if escape {
                         put_be_u32(&mut jdata, 0, 0);
                     }
-                    self.write_jblk_raw(&jsb, data_jblk, &jdata)?;
+                    let pblk = self.journal_pblk(data_jblk)?;
+                    data_writes.push((pblk, jdata));
                     tag_specs.push((*fs_blk, escape, csum));
                 }
                 let desc_blk = build_descriptor_block(&jsb, tid, &tag_specs);
-                self.write_jblk_raw(&jsb, desc_jblk, &desc_blk)?;
+                let desc_pblk = self.journal_pblk(desc_jblk)?;
+                j_writes.push((desc_pblk, desc_blk));
+                j_writes.extend(data_writes);
             }
+            write_coalesced_blocks(self.dev.as_ref(), self.block_size as u64, &j_writes)?;
 
             if self.crash_point == CrashPoint::BeforeCommitBlock {
                 jsb.start = jsb.first;
@@ -172,9 +236,8 @@ impl TxnStore {
             let commit_jblk = jcur;
             let commit_blk = build_commit_block(&jsb, tid);
             self.write_jblk_raw(&jsb, commit_jblk, &commit_blk)?;
-            self.dev.flush()?;
 
-            // Step 2: Anchor jsb.s_start and set INCOMPAT_RECOVER in ext4 superblock.
+            // Step 2: Anchor jsb.s_start and set INCOMPAT_RECOVER in ext4 superblock, then flush.
             jsb.start = jsb.first;
             jsb.sync_raw();
             self.write_jblk_raw(&jsb, 0, &jsb.raw)?;
@@ -190,10 +253,8 @@ impl TxnStore {
                 )));
             }
 
-            // Step 3: Write metadata blocks to their final filesystem locations.
-            for (pblk, data) in batch {
-                write_all_at(self.dev.as_ref(), pblk * self.block_size as u64, data)?;
-            }
+            // Step 3: Write metadata blocks to their final filesystem locations (coalescing contiguous blocks).
+            write_coalesced_blocks(self.dev.as_ref(), self.block_size as u64, batch)?;
             self.dev.flush()?;
 
             if self.crash_point == CrashPoint::AfterInPlaceBeforeSuperClear {
@@ -219,14 +280,52 @@ impl TxnStore {
         Ok(())
     }
 
-    fn write_jblk_raw(&self, _jsb: &JournalSuperblock, jblk: u32, data: &[u8]) -> Result<()> {
-        let pblk = *self
-            .journal_extents
+    fn journal_pblk(&self, jblk: u32) -> Result<u64> {
+        self.journal_extents
             .get(jblk as usize)
-            .ok_or_else(|| Error::Corrupt(format!("journal block {jblk} out of bounds")))?;
+            .copied()
+            .ok_or_else(|| Error::Corrupt(format!("journal block {jblk} out of bounds")))
+    }
+
+    fn write_jblk_raw(&self, _jsb: &JournalSuperblock, jblk: u32, data: &[u8]) -> Result<()> {
+        let pblk = self.journal_pblk(jblk)?;
         let off = pblk * self.block_size as u64;
         write_all_at(self.dev.as_ref(), off, data)
     }
+}
+
+fn write_coalesced_blocks(
+    dev: &dyn BlockDevice,
+    block_size: u64,
+    items: &[(u64, Vec<u8>)],
+) -> Result<()> {
+    const MAX_COALESCE_BYTES: usize = 256 * 1024;
+    let mut i = 0usize;
+    let mut buf = Vec::new();
+    while i < items.len() {
+        let start_pblk = items[i].0;
+        let mut run_len = 1usize;
+        let mut total_bytes = items[i].1.len();
+        while i + run_len < items.len()
+            && items[i + run_len].0 == start_pblk + run_len as u64
+            && total_bytes + items[i + run_len].1.len() <= MAX_COALESCE_BYTES
+        {
+            total_bytes += items[i + run_len].1.len();
+            run_len += 1;
+        }
+        if run_len == 1 {
+            write_all_at(dev, start_pblk * block_size, &items[i].1)?;
+        } else {
+            buf.clear();
+            buf.reserve(total_bytes);
+            for item in &items[i..i + run_len] {
+                buf.extend_from_slice(&item.1);
+            }
+            write_all_at(dev, start_pblk * block_size, &buf)?;
+        }
+        i += run_len;
+    }
+    Ok(())
 }
 
 pub struct DevJournalIo<'a> {

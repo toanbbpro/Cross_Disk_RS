@@ -7,6 +7,7 @@ use crate::superblock::{RO_COMPAT_SPARSE_SUPER, Superblock, le_u16};
 pub trait AllocIo {
     fn read_block(&self, pblock: u64) -> Result<Vec<u8>>;
     fn write_block(&mut self, pblock: u64, data: &[u8]) -> Result<()>;
+    fn mark_group_dirty(&mut self, _group: usize, _old: &GroupDesc) {}
 }
 
 pub fn alloc_block<I: AllocIo + ?Sized>(
@@ -15,7 +16,19 @@ pub fn alloc_block<I: AllocIo + ?Sized>(
     groups: &mut [GroupDesc],
     goal_group: u32,
 ) -> Result<u64> {
-    if sb.free_blocks_count == 0 {
+    let (pblk, _) = alloc_blocks_contiguous(io, sb, groups, goal_group, 1)?;
+    Ok(pblk)
+}
+
+/// Allocate `1..=max_count` contiguous free blocks in a single group bitmap update.
+pub fn alloc_blocks_contiguous<I: AllocIo + ?Sized>(
+    io: &mut I,
+    sb: &mut Superblock,
+    groups: &mut [GroupDesc],
+    goal_group: u32,
+    max_count: u32,
+) -> Result<(u64, u32)> {
+    if sb.free_blocks_count == 0 || max_count == 0 {
         return Err(Error::NoSpace);
     }
     let ngroups = groups.len();
@@ -30,16 +43,24 @@ pub fn alloc_block<I: AllocIo + ?Sized>(
             io.read_block(groups[g].block_bitmap)?
         };
         let blocks_in_grp = sb.blocks_in_group(g as u32);
-        if let Some(bit) = find_first_zero(&bmap, blocks_in_grp) {
-            set_bit(&mut bmap, bit, true);
+        if let Some(first_bit) = find_first_zero(&bmap, blocks_in_grp) {
+            let cap = max_count.min(groups[g].free_blocks_count);
+            let mut count = 1u32;
+            while count < cap && first_bit + count < blocks_in_grp && !is_bit_set(&bmap, first_bit + count) {
+                count += 1;
+            }
+            io.mark_group_dirty(g, &groups[g]);
+            for b in first_bit..first_bit + count {
+                set_bit(&mut bmap, b, true);
+            }
             groups[g].flags &= !BG_BLOCK_UNINIT;
-            groups[g].free_blocks_count -= 1;
-            sb.free_blocks_count -= 1;
+            groups[g].free_blocks_count -= count;
+            sb.free_blocks_count -= count as u64;
             stamp_block_bitmap_csum(sb, &mut groups[g], &bmap);
             groups[g].sync_raw(sb);
             io.write_block(groups[g].block_bitmap, &bmap)?;
-            let pblock = sb.group_first_block(g as u32) + bit as u64;
-            return Ok(pblock);
+            let pblock = sb.group_first_block(g as u32) + first_bit as u64;
+            return Ok((pblock, count));
         }
     }
     Err(Error::NoSpace)
@@ -63,6 +84,7 @@ pub fn free_block<I: AllocIo + ?Sized>(
         io.read_block(groups[g].block_bitmap)?
     };
     if is_bit_set(&bmap, bit) {
+        io.mark_group_dirty(g, &groups[g]);
         set_bit(&mut bmap, bit, false);
         groups[g].flags &= !BG_BLOCK_UNINIT;
         groups[g].free_blocks_count += 1;
@@ -110,6 +132,7 @@ pub fn alloc_inode<I: AllocIo + ?Sized>(
         }
         let min_bit = if g == 0 { sb.first_ino - 1 } else { 0 };
         if let Some(bit) = find_first_zero_from(&bmap, min_bit, sb.inodes_per_group) {
+            io.mark_group_dirty(g, &groups[g]);
             set_bit(&mut bmap, bit, true);
             groups[g].flags &= !BG_INODE_UNINIT;
             groups[g].free_inodes_count -= 1;
@@ -147,6 +170,7 @@ pub fn free_inode<I: AllocIo + ?Sized>(
         io.read_block(groups[g].inode_bitmap)?
     };
     if is_bit_set(&bmap, bit) {
+        io.mark_group_dirty(g, &groups[g]);
         set_bit(&mut bmap, bit, false);
         groups[g].flags &= !BG_INODE_UNINIT;
         groups[g].free_inodes_count += 1;
@@ -264,7 +288,33 @@ fn find_first_zero(bmap: &[u8], limit: u32) -> Option<u32> {
 }
 
 fn find_first_zero_from(bmap: &[u8], start: u32, limit: u32) -> Option<u32> {
-    (start..limit).find(|&bit| !is_bit_set(bmap, bit))
+    if start >= limit {
+        return None;
+    }
+    let mut bit = start;
+    // Scan unaligned head bits up to a 64-bit word boundary.
+    while bit < limit && (bit & 63) != 0 {
+        if !is_bit_set(bmap, bit) {
+            return Some(bit);
+        }
+        bit += 1;
+    }
+    let mut byte_idx = (bit / 8) as usize;
+    while bit + 64 <= limit && byte_idx + 8 <= bmap.len() {
+        let word = u64::from_le_bytes(bmap[byte_idx..byte_idx + 8].try_into().unwrap());
+        if word != u64::MAX {
+            return Some(bit + word.trailing_ones());
+        }
+        bit += 64;
+        byte_idx += 8;
+    }
+    while bit < limit {
+        if !is_bit_set(bmap, bit) {
+            return Some(bit);
+        }
+        bit += 1;
+    }
+    None
 }
 
 #[inline]

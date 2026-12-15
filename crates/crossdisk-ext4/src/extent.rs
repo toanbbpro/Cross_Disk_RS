@@ -154,6 +154,19 @@ fn stamp_ext_block(sb: &Superblock, ino: u32, ino_gen: u32, blk: &mut [u8]) {
     }
 }
 
+/// State of logical block `lblock` in an extent tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtentLookup {
+    /// Mapped to physical `pblock` for `avail_blocks` contiguous blocks; `unwritten` indicates preallocated zeros.
+    Mapped {
+        pblock: u64,
+        avail_blocks: u32,
+        unwritten: bool,
+    },
+    /// Unmapped sparse hole for at least `hole_blocks` contiguous logical blocks.
+    Hole { hole_blocks: u32 },
+}
+
 /// Resolve logical block `lblock` -> `Some((pblock, is_unwritten))` or `None` (sparse hole).
 pub fn lookup_extent<I: ExtentIo + ?Sized>(
     io: &I,
@@ -163,8 +176,44 @@ pub fn lookup_extent<I: ExtentIo + ?Sized>(
     root_bytes: &[u8; 60],
     lblock: u32,
 ) -> Result<Option<(u64, bool)>> {
+    match lookup_extent_state(io, sb, ino, ino_gen, root_bytes, lblock)? {
+        ExtentLookup::Mapped {
+            pblock, unwritten, ..
+        } => Ok(Some((pblock, unwritten))),
+        ExtentLookup::Hole { .. } => Ok(None),
+    }
+}
+
+/// Resolve logical block `lblock` -> `Some((pblock, contiguous_blocks_from_lblock, is_unwritten))` or `None`.
+pub fn lookup_extent_run<I: ExtentIo + ?Sized>(
+    io: &I,
+    sb: &Superblock,
+    ino: u32,
+    ino_gen: u32,
+    root_bytes: &[u8; 60],
+    lblock: u32,
+) -> Result<Option<(u64, u32, bool)>> {
+    match lookup_extent_state(io, sb, ino, ino_gen, root_bytes, lblock)? {
+        ExtentLookup::Mapped {
+            pblock,
+            avail_blocks,
+            unwritten,
+        } => Ok(Some((pblock, avail_blocks, unwritten))),
+        ExtentLookup::Hole { .. } => Ok(None),
+    }
+}
+
+pub fn lookup_extent_state<I: ExtentIo + ?Sized>(
+    io: &I,
+    sb: &Superblock,
+    ino: u32,
+    ino_gen: u32,
+    root_bytes: &[u8; 60],
+    lblock: u32,
+) -> Result<ExtentLookup> {
     let mut node_buf: Vec<u8> = root_bytes.to_vec();
     let mut is_root = true;
+    let mut upper_bound: Option<u32> = None;
     for _depth_guard in 0..8 {
         if !is_root {
             verify_ext_block(sb, ino, ino_gen, &node_buf)?;
@@ -177,30 +226,51 @@ pub fn lookup_extent<I: ExtentIo + ?Sized>(
                 let ext = Extent::parse(&node_buf[off..off + 12]);
                 let cnt = ext.block_count();
                 if lblock >= ext.logical && lblock < ext.logical.saturating_add(cnt) {
-                    let delta = (lblock - ext.logical) as u64;
-                    return Ok(Some((ext.start + delta, ext.is_unwritten())));
+                    let delta = lblock - ext.logical;
+                    return Ok(ExtentLookup::Mapped {
+                        pblock: ext.start + delta as u64,
+                        avail_blocks: cnt - delta,
+                        unwritten: ext.is_unwritten(),
+                    });
                 }
                 if ext.logical > lblock {
-                    break;
+                    return Ok(ExtentLookup::Hole {
+                        hole_blocks: (ext.logical - lblock).max(1),
+                    });
                 }
             }
-            return Ok(None);
+            let hole_blocks = upper_bound
+                .map(|ub| ub.saturating_sub(lblock).max(1))
+                .unwrap_or(u32::MAX);
+            return Ok(ExtentLookup::Hole { hole_blocks });
         } else {
             if n == 0 {
-                return Ok(None);
+                return Ok(ExtentLookup::Hole {
+                    hole_blocks: upper_bound
+                        .map(|ub| ub.saturating_sub(lblock).max(1))
+                        .unwrap_or(u32::MAX),
+                });
             }
-            let mut chosen = None;
+            let mut chosen_idx = None;
             for i in 0..n {
                 let off = 12 + i * 12;
                 let idx = ExtentIdx::parse(&node_buf[off..off + 12]);
                 if idx.logical <= lblock {
-                    chosen = Some(idx.leaf);
+                    chosen_idx = Some((i, idx.leaf));
                 } else {
+                    upper_bound = Some(
+                        upper_bound
+                            .map(|ub| ub.min(idx.logical))
+                            .unwrap_or(idx.logical),
+                    );
                     break;
                 }
             }
-            let Some(child_blk) = chosen else {
-                return Ok(None);
+            let Some((_, child_blk)) = chosen_idx else {
+                let first_idx = ExtentIdx::parse(&node_buf[12..24]);
+                return Ok(ExtentLookup::Hole {
+                    hole_blocks: first_idx.logical.saturating_sub(lblock).max(1),
+                });
             };
             node_buf = io.read_block(child_blk)?;
             is_root = false;

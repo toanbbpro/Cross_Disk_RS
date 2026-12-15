@@ -269,12 +269,6 @@ impl FileBlockDevice {
     pub fn open(path: impl AsRef<Path>, writable: bool) -> Result<Self> {
         let mut opts = OpenOptions::new();
         opts.read(true).write(writable);
-        #[cfg(windows)]
-        if writable {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
-            opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
-        }
         let file = opts.open(path.as_ref())?;
         let len = file.metadata()?.len();
         Ok(Self {
@@ -511,10 +505,34 @@ impl BlockDevice for CachedDevice {
         let first_chunk = offset / self.chunk_size as u64;
         let last_chunk = (offset + buf.len() as u64 - 1) / self.chunk_size as u64;
         let res = self.inner.write_at(offset, buf);
-        // Evict overlapping cache chunks unconditionally even on error so partial writes cannot stay stale.
         let mut cache = self.cache.lock().unwrap();
-        for c in first_chunk..=last_chunk {
-            cache.pop(&c);
+        match res {
+            Ok(written) if written == buf.len() && buf.len() <= self.chunk_size * 2 => {
+                let mut pos = 0usize;
+                for c in first_chunk..=last_chunk {
+                    let chunk_base = c * self.chunk_size as u64;
+                    let cur_off = offset + pos as u64;
+                    let in_chunk = (cur_off - chunk_base) as usize;
+                    let avail = self.chunk_size - in_chunk;
+                    let take = (written - pos).min(avail);
+                    if let Some(arc) = cache.get_mut(&c) {
+                        if arc.len() >= in_chunk + take {
+                            let vec = Arc::make_mut(arc);
+                            vec[in_chunk..in_chunk + take]
+                                .copy_from_slice(&buf[pos..pos + take]);
+                        } else {
+                            cache.pop(&c);
+                        }
+                    }
+                    pos += take;
+                }
+            }
+            _ => {
+                // Evict overlapping cache chunks unconditionally on error, partial write, or large streaming write.
+                for c in first_chunk..=last_chunk {
+                    cache.pop(&c);
+                }
+            }
         }
         res
     }
@@ -620,6 +638,25 @@ mod tests {
         cached.write_at(100, b"NEW_DATA").unwrap();
         cached.read_at(100, &mut buf).unwrap();
         assert_eq!(&buf, b"NEW_DATA");
+    }
+
+    #[test]
+    fn cached_device_write_through_updates_existing_chunk_in_place() {
+        let base = Arc::new(MemBlockDevice::new(256 * 1024, 512, false));
+        base.write_at(100, b"OLD_DATA").unwrap();
+        base.write_at(200, b"NEIGHBOR").unwrap();
+        let cached = CachedDevice::new(base.clone(), 8);
+
+        let mut buf = [0u8; 8];
+        cached.read_at(100, &mut buf).unwrap();
+        assert_eq!(&buf, b"OLD_DATA");
+
+        cached.write_at(100, b"NEW_DATA").unwrap();
+        assert!(cached.cache.lock().unwrap().contains(&0));
+        cached.read_at(100, &mut buf).unwrap();
+        assert_eq!(&buf, b"NEW_DATA");
+        cached.read_at(200, &mut buf).unwrap();
+        assert_eq!(&buf, b"NEIGHBOR");
     }
 
     #[test]

@@ -521,7 +521,7 @@ pub fn run_mount_worker() -> ! {
         }
     };
 
-    let cached: Arc<dyn BlockDevice> = Arc::new(CachedDevice::new(base, 256));
+    let cached: Arc<dyn BlockDevice> = Arc::new(CachedDevice::new(base, 2048));
     let dev: Arc<dyn BlockDevice> = if has_part {
         match PartitionSlice::new(cached, part_offset, part_len) {
             Ok(s) => Arc::new(s),

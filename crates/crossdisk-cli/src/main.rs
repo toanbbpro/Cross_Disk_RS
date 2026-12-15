@@ -123,7 +123,7 @@ fn open_target_device(
         return Err(crossdisk_core::Error::InvalidName);
     };
 
-    let cached: Arc<dyn BlockDevice> = Arc::new(CachedDevice::new(base, 256));
+    let cached: Arc<dyn BlockDevice> = Arc::new(CachedDevice::new(base, 2048));
     if let Some((start, len)) = slice_bounds {
         Ok(Arc::new(PartitionSlice::new(cached, start, len)?))
     } else if let Some(p_idx) = part {

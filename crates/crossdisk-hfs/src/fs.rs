@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crossdisk_core::{
     Attr, BlockDevice, DirEntry, Error, Filesystem, NodeId, NodeKind, OpenOptions, Result,
@@ -71,11 +72,12 @@ struct HfsSnapshot {
     allocator: HfsAllocator,
     cat_hdr: BtHeader,
     ext_hdr: BtHeader,
-    thread_cache: HashMap<u32, (u32, String)>,
 }
 
 pub struct HfsFs {
-    state: Mutex<HfsState>,
+    dev: Arc<dyn BlockDevice>,
+    needs_flush: AtomicBool,
+    state: RwLock<HfsState>,
 }
 
 impl HfsFs {
@@ -233,17 +235,19 @@ impl HfsFs {
         }
 
         Ok(Self {
-            state: Mutex::new(st),
+            dev: st.dev.clone(),
+            needs_flush: AtomicBool::new(false),
+            state: RwLock::new(st),
         })
     }
 
     #[doc(hidden)]
     pub fn set_crash_point(&self, cp: HfsCrashPoint) {
-        self.state.lock().unwrap().crash_point = cp;
+        self.state.write().unwrap().crash_point = cp;
     }
 
     pub fn check_invariants(&self) -> Result<()> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let cat_count = {
             let store = CatRoStore(&st);
             if st.case_sensitive {
@@ -326,7 +330,7 @@ impl HfsFs {
 
 impl Filesystem for HfsFs {
     fn volume(&self) -> VolumeInfo {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let fs_name = if st.signature == HFSX_SIGNATURE {
             "HFSX"
         } else {
@@ -351,7 +355,7 @@ impl Filesystem for HfsFs {
     }
 
     fn lookup(&self, parent: NodeId, name: &str) -> Result<NodeId> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let (_, _, payload) = st.lookup_raw(parent as u32, name)?;
         match payload {
             CatalogPayload::Folder(f) => Ok(f.folder_id as NodeId),
@@ -368,7 +372,7 @@ impl Filesystem for HfsFs {
     }
 
     fn getattr(&self, id: NodeId) -> Result<Attr> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let (_, _, payload) = st.find_by_cnid(id as u32)?;
         match payload {
             CatalogPayload::Folder(f) => Ok(folder_to_attr(&f)),
@@ -378,7 +382,7 @@ impl Filesystem for HfsFs {
     }
 
     fn readdir(&self, dir_id: NodeId) -> Result<Vec<DirEntry>> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let pid = dir_id as u32;
         let (_, _, p_pay) = st.find_by_cnid(pid)?;
         if !matches!(p_pay, CatalogPayload::Folder(_)) {
@@ -416,8 +420,17 @@ impl Filesystem for HfsFs {
         Ok(out)
     }
 
+    fn is_dir_empty(&self, dir_id: NodeId) -> Result<bool> {
+        let st = self.state.read().unwrap();
+        let (_, _, p_pay) = st.find_by_cnid(dir_id as u32)?;
+        let CatalogPayload::Folder(f) = p_pay else {
+            return Err(Error::NotDir);
+        };
+        Ok(f.valence == 0)
+    }
+
     fn read(&self, id: NodeId, off: u64, buf: &mut [u8]) -> Result<usize> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let (_, _, payload) = st.find_by_cnid(id as u32)?;
         let CatalogPayload::File(f) = payload else {
             return Err(Error::IsDir);
@@ -433,9 +446,10 @@ impl Filesystem for HfsFs {
             let pos = off + copied as u64;
             let logical_blk = (pos / bs) as u32;
             let in_blk = (pos % bs) as usize;
-            let pblk = map_logical_in_extents(&exts, logical_blk)
+            let (pblk, avail_blks) = map_logical_run_in_extents(&exts, logical_blk)
                 .ok_or_else(|| Error::Corrupt(format!("missing extent for file {}", f.file_id)))?;
-            let n = (want - copied).min(bs as usize - in_blk);
+            let max_run = (avail_blks as usize * bs as usize) - in_blk;
+            let n = (want - copied).min(max_run);
             st.read_raw_at(pblk as u64 * bs + in_blk as u64, &mut buf[copied..copied + n])?;
             copied += n;
         }
@@ -453,7 +467,7 @@ impl Filesystem for HfsFs {
     }
 
     fn create(&self, parent: NodeId, name: &str, kind: NodeKind) -> Result<NodeId> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         let snap = st.begin_meta_op()?;
         let res = (|| -> Result<NodeId> {
             if name.is_empty() || name == "." || name == ".." || name.contains(['/', ':', '\0']) {
@@ -518,6 +532,9 @@ impl Filesystem for HfsFs {
                 st.file_count += 1;
             }
 
+            if st.thread_cache.len() >= 65_536 {
+                st.thread_cache.clear();
+            }
             st.thread_cache.insert(cnid, (pid, name.to_string()));
             p_folder.valence += 1;
             p_folder.modify_date = now;
@@ -530,12 +547,14 @@ impl Filesystem for HfsFs {
         })();
         if res.is_err() {
             st.abort_meta_op(snap);
+        } else {
+            self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         }
         res
     }
 
     fn write(&self, id: NodeId, off: u64, data: &[u8]) -> Result<usize> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         let snap = st.begin_meta_op()?;
         let res = (|| -> Result<usize> {
             let cnid = id as u32;
@@ -564,9 +583,10 @@ impl Filesystem for HfsFs {
                 let pos = off + written as u64;
                 let lblk = (pos / bs) as u32;
                 let in_blk = (pos % bs) as usize;
-                let pblk = map_logical_in_extents(&exts, lblk)
+                let (pblk, avail_blks) = map_logical_run_in_extents(&exts, lblk)
                     .ok_or_else(|| Error::Corrupt("missing allocated extent".into()))?;
-                let chunk = (data.len() - written).min(bs as usize - in_blk);
+                let max_run = (avail_blks as usize * bs as usize) - in_blk;
+                let chunk = (data.len() - written).min(max_run);
                 write_all_at(
                     st.dev.as_ref(),
                     pblk as u64 * bs + in_blk as u64,
@@ -591,12 +611,14 @@ impl Filesystem for HfsFs {
         })();
         if res.is_err() {
             st.abort_meta_op(snap);
+        } else {
+            self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         }
         res
     }
 
     fn set_len(&self, id: NodeId, len: u64) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         let snap = st.begin_meta_op()?;
         let res = (|| -> Result<()> {
             let cnid = id as u32;
@@ -642,12 +664,14 @@ impl Filesystem for HfsFs {
         })();
         if res.is_err() {
             st.abort_meta_op(snap);
+        } else {
+            self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         }
         res
     }
 
     fn set_times(&self, id: NodeId, t: SetTimes) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         let snap = st.begin_meta_op()?;
         let res = (|| -> Result<()> {
             let (pid, name, payload) = st.find_by_cnid(id as u32)?;
@@ -689,12 +713,14 @@ impl Filesystem for HfsFs {
         })();
         if res.is_err() {
             st.abort_meta_op(snap);
+        } else {
+            self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         }
         res
     }
 
     fn remove(&self, parent: NodeId, name: &str) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         let snap = st.begin_meta_op()?;
         let res = (|| -> Result<()> {
             let pid = parent as u32;
@@ -708,6 +734,8 @@ impl Filesystem for HfsFs {
         })();
         if res.is_err() {
             st.abort_meta_op(snap);
+        } else {
+            self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         }
         res
     }
@@ -720,7 +748,7 @@ impl Filesystem for HfsFs {
         dst_name: &str,
         replace: bool,
     ) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         let snap = st.begin_meta_op()?;
         let res = (|| -> Result<()> {
             if dst_name.is_empty()
@@ -793,6 +821,9 @@ impl Filesystem for HfsFs {
                 serialize_thread_record(src_cnid, src_is_dir, dpid, dst_name),
                 true,
             )?;
+            if st.thread_cache.len() >= 65_536 {
+                st.thread_cache.clear();
+            }
             st.thread_cache.insert(src_cnid, (dpid, dst_name.to_string()));
 
             if spid != dpid {
@@ -814,21 +845,27 @@ impl Filesystem for HfsFs {
         })();
         if res.is_err() {
             st.abort_meta_op(snap);
+        } else {
+            self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         }
         res
     }
 
     fn is_disconnected(&self) -> bool {
-        self.state.lock().unwrap().dev.is_disconnected()
+        self.dev.is_disconnected()
     }
 
     fn check_online(&self) -> Result<()> {
-        self.state.lock().unwrap().dev.check_online()
+        self.dev.check_online()
     }
 
     fn flush(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        if !self.needs_flush.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut st = self.state.write().unwrap();
         if st.poisoned || st.read_only {
+            self.needs_flush.store(false, Ordering::Release);
             return Ok(());
         }
         if st.dirty_vh || st.allocator.dirty {
@@ -852,6 +889,7 @@ impl Filesystem for HfsFs {
             st.write_clean_vh_direct()?;
             st.volume_marked_dirty = false;
         }
+        self.needs_flush.store(st.volume_marked_dirty, Ordering::Release);
         Ok(())
     }
 
@@ -887,7 +925,6 @@ impl HfsState {
             allocator: self.allocator.clone(),
             cat_hdr: self.cat_hdr.clone(),
             ext_hdr: self.ext_hdr.clone(),
-            thread_cache: self.thread_cache.clone(),
         }
     }
 
@@ -920,7 +957,7 @@ impl HfsState {
         self.allocator = snap.allocator;
         self.cat_hdr = snap.cat_hdr;
         self.ext_hdr = snap.ext_hdr;
-        self.thread_cache = snap.thread_cache;
+        self.thread_cache.clear();
         self.dirty_vh = false;
     }
 
@@ -1344,9 +1381,31 @@ impl HfsState {
 
 }
 
+fn inline_extents_cover(fork: &HfsForkData) -> bool {
+    let covered: u32 = fork.extents.iter().map(|e| e.block_count).sum();
+    covered >= fork.total_blocks
+}
+
 struct CatRoStore<'a>(&'a HfsState);
 impl BtStorage for CatRoStore<'_> {
     fn read_node(&self, node_idx: u32) -> Result<Vec<u8>> {
+        if inline_extents_cover(&self.0.catalog_fork) {
+            return read_btree_node(
+                self.0.dev.as_ref(),
+                self.0.tx_stage.as_ref(),
+                &self.0.ro_overlay,
+                self.0.block_size,
+                &self.0.catalog_fork,
+                self.0.cat_hdr.node_size,
+                node_idx,
+                &self.0.catalog_fork.extents,
+            );
+        }
+        let exts = self.0.collect_fork_extents(
+            K_HFS_CATALOG_FILE_ID,
+            FORK_TYPE_DATA,
+            &self.0.catalog_fork,
+        )?;
         read_btree_node(
             self.0.dev.as_ref(),
             self.0.tx_stage.as_ref(),
@@ -1355,7 +1414,7 @@ impl BtStorage for CatRoStore<'_> {
             &self.0.catalog_fork,
             self.0.cat_hdr.node_size,
             node_idx,
-            &self.0.collect_fork_extents(K_HFS_CATALOG_FILE_ID, FORK_TYPE_DATA, &self.0.catalog_fork)?,
+            &exts,
         )
     }
     fn write_node(&mut self, _node_idx: u32, _data: &[u8]) -> Result<()> {
@@ -1369,6 +1428,18 @@ impl BtStorage for CatRoStore<'_> {
 struct CatRwStore<'a>(&'a mut HfsState);
 impl BtStorage for CatRwStore<'_> {
     fn read_node(&self, node_idx: u32) -> Result<Vec<u8>> {
+        if inline_extents_cover(&self.0.catalog_fork) {
+            return read_btree_node(
+                self.0.dev.as_ref(),
+                self.0.tx_stage.as_ref(),
+                &self.0.ro_overlay,
+                self.0.block_size,
+                &self.0.catalog_fork,
+                self.0.cat_hdr.node_size,
+                node_idx,
+                &self.0.catalog_fork.extents,
+            );
+        }
         let exts = self.0.collect_fork_extents(
             K_HFS_CATALOG_FILE_ID,
             FORK_TYPE_DATA,
@@ -1386,6 +1457,10 @@ impl BtStorage for CatRwStore<'_> {
         )
     }
     fn write_node(&mut self, node_idx: u32, data: &[u8]) -> Result<()> {
+        if inline_extents_cover(&self.0.catalog_fork) {
+            let exts = self.0.catalog_fork.extents;
+            return write_btree_node(self.0, &exts, node_idx, data);
+        }
         let exts = self.0.collect_fork_extents(
             K_HFS_CATALOG_FILE_ID,
             FORK_TYPE_DATA,
@@ -1468,15 +1543,20 @@ impl BtStorage for ExtRwStore<'_> {
     }
 }
 
-fn map_logical_in_extents(exts: &[HfsExtent], logical_blk: u32) -> Option<u32> {
+fn map_logical_run_in_extents(exts: &[HfsExtent], logical_blk: u32) -> Option<(u32, u32)> {
     let mut acc = 0u32;
     for e in exts {
         if logical_blk < acc + e.block_count {
-            return Some(e.start_block + (logical_blk - acc));
+            let delta = logical_blk - acc;
+            return Some((e.start_block + delta, e.block_count - delta));
         }
         acc += e.block_count;
     }
     None
+}
+
+fn map_logical_in_extents(exts: &[HfsExtent], logical_blk: u32) -> Option<u32> {
+    map_logical_run_in_extents(exts, logical_blk).map(|(p, _)| p)
 }
 
 fn read_with_layers(

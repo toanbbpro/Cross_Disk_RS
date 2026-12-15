@@ -83,11 +83,15 @@ pub fn omap_lookup(
         read_exact_at(dev, cur_paddr * block_size as u64, &mut buf)?;
         let node = ApfsBTreeNode::parse(&buf, 16, 16)?;
         if node.is_leaf() {
+            let start = node.records.partition_point(|(k, _)| le_u64(k, 0) < target_oid);
             let mut best: Option<OmapEntry> = None;
-            for (k, v) in &node.records {
+            for (k, v) in &node.records[start..] {
                 let oid = le_u64(k, 0);
+                if oid > target_oid {
+                    break;
+                }
                 let xid = le_u64(k, 8);
-                if oid == target_oid && xid <= max_xid {
+                if xid <= max_xid {
                     let flags = le_u32(v, 0);
                     let size = le_u32(v, 4);
                     let paddr = le_u64(v, 8);
@@ -100,6 +104,8 @@ pub fn omap_lookup(
                             paddr,
                         });
                     }
+                } else {
+                    break;
                 }
             }
             return Ok(best.filter(|e| (e.flags & OMAP_VAL_DELETED) == 0 && e.paddr != 0));
@@ -107,15 +113,11 @@ pub fn omap_lookup(
             if node.records.is_empty() {
                 return Ok(None);
             }
-            let mut chosen = le_u64(&node.records[0].1, 0);
-            for (k, v) in &node.records {
-                if compare_omap_keys(k, &target_key) != Ordering::Greater {
-                    chosen = le_u64(v, 0);
-                } else {
-                    break;
-                }
-            }
-            cur_paddr = chosen;
+            let pos = node
+                .records
+                .partition_point(|(k, _)| compare_omap_keys(k, &target_key) != Ordering::Greater);
+            let chosen_idx = pos.saturating_sub(1);
+            cur_paddr = le_u64(&node.records[chosen_idx].1, 0);
         }
     }
     Err(Error::Corrupt("APFS omap B-tree depth exceeded".into()))

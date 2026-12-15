@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossdisk_core::{
@@ -28,7 +30,10 @@ use crate::obj::{
     OBJECT_TYPE_FS, OBJECT_TYPE_NX_SUPERBLOCK, OBJECT_TYPE_OMAP, ObjHeader, le_u32, le_u64,
     put_le_u32, put_le_u64, stamp_checksum, verify_checksum,
 };
-use crate::omap::{OmapPhys, make_omap_key, omap_lookup, read_omap_phys};
+use crate::omap::{
+    OMAP_VAL_DELETED, OmapEntry, OmapPhys, compare_omap_keys, make_omap_key, omap_lookup,
+    read_omap_phys,
+};
 use crate::spaceman::Spaceman;
 use crate::volume::{
     APFS_INCOMPAT_DATALESS_SNAPS, APFS_RW_SUPPORTED_INCOMPAT, ApfsSuperblock, read_apsb,
@@ -58,6 +63,7 @@ struct ApfsState {
     notes: Option<String>,
     crash_point: Option<CrashPoint>,
     poisoned: bool,
+    node_cache: Mutex<HashMap<(u64, bool), Arc<ApfsBTreeNode>>>,
 }
 
 struct WorkTxn {
@@ -70,6 +76,8 @@ struct WorkTxn {
 }
 
 pub struct ApfsFs {
+    raw_dev: Arc<dyn BlockDevice>,
+    dirty_since_flush: AtomicBool,
     state: RwLock<ApfsState>,
 }
 
@@ -206,6 +214,8 @@ impl ApfsFs {
         }
 
         Ok(Self {
+            raw_dev: dev.clone(),
+            dirty_since_flush: AtomicBool::new(false),
             state: RwLock::new(ApfsState {
                 raw_dev: dev,
                 vol_dev,
@@ -225,6 +235,7 @@ impl ApfsFs {
                 },
                 crash_point: None,
                 poisoned: false,
+                node_cache: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -426,6 +437,111 @@ impl ApfsState {
         )
     }
 
+    fn read_cached_node(
+        &self,
+        paddr: u64,
+        is_omap: bool,
+    ) -> Result<Arc<ApfsBTreeNode>> {
+        if let Some(hit) = self.node_cache.lock().unwrap().get(&(paddr, is_omap)) {
+            return Ok(Arc::clone(hit));
+        }
+        let bs = self.container.nx.block_size;
+        let (fk, fv) = if is_omap { (16, 16) } else { (0, 0) };
+        let mut buf = vec![0u8; bs as usize];
+        let parsed = match read_exact_at(self.vol_dev.as_ref(), paddr * bs as u64, &mut buf) {
+            Ok(()) if verify_checksum(&buf) || std::ptr::eq(self.raw_dev.as_ref(), self.vol_dev.as_ref()) => {
+                ApfsBTreeNode::parse(&buf, fk, fv)?
+            }
+            first_res => {
+                if !std::ptr::eq(self.raw_dev.as_ref(), self.vol_dev.as_ref()) {
+                    let mut raw_buf = vec![0u8; bs as usize];
+                    if read_exact_at(self.raw_dev.as_ref(), paddr * bs as u64, &mut raw_buf).is_ok()
+                        && verify_checksum(&raw_buf)
+                    {
+                        ApfsBTreeNode::parse(&raw_buf, fk, fv)?
+                    } else {
+                        first_res?;
+                        ApfsBTreeNode::parse(&buf, fk, fv)?
+                    }
+                } else {
+                    first_res?;
+                    ApfsBTreeNode::parse(&buf, fk, fv)?
+                }
+            }
+        };
+        let arc = Arc::new(parsed);
+        let mut cache = self.node_cache.lock().unwrap();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert((paddr, is_omap), Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    fn omap_lookup_cached(
+        &self,
+        tree_root_paddr: u64,
+        target_oid: u64,
+        max_xid: u64,
+    ) -> Result<Option<OmapEntry>> {
+        let mut cur_paddr = tree_root_paddr;
+        let target_key = make_omap_key(target_oid, max_xid);
+        for _ in 0..16 {
+            let node = self.read_cached_node(cur_paddr, true)?;
+            if node.is_leaf() {
+                let start = node
+                    .records
+                    .partition_point(|(k, _)| le_u64(k, 0) < target_oid);
+                let mut best: Option<OmapEntry> = None;
+                for (k, v) in &node.records[start..] {
+                    let oid = le_u64(k, 0);
+                    if oid > target_oid {
+                        break;
+                    }
+                    let xid = le_u64(k, 8);
+                    if xid <= max_xid {
+                        let flags = le_u32(v, 0);
+                        let size = le_u32(v, 4);
+                        let paddr = le_u64(v, 8);
+                        if best.is_none_or(|b| xid > b.xid) {
+                            best = Some(OmapEntry {
+                                oid,
+                                xid,
+                                flags,
+                                size,
+                                paddr,
+                            });
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                return Ok(best.filter(|e| (e.flags & OMAP_VAL_DELETED) == 0 && e.paddr != 0));
+            } else {
+                if node.records.is_empty() {
+                    return Ok(None);
+                }
+                let pos = node
+                    .records
+                    .partition_point(|(k, _)| compare_omap_keys(k, &target_key) != Ordering::Greater);
+                cur_paddr = le_u64(&node.records[pos.saturating_sub(1)].1, 0);
+            }
+        }
+        Err(Error::Corrupt("APFS omap B-tree depth exceeded".into()))
+    }
+
+    fn read_fs_node_cached(
+        &self,
+        vol_omap_root: u64,
+        virtual_oid: u64,
+        xid: u64,
+    ) -> Result<Arc<ApfsBTreeNode>> {
+        let entry = self
+            .omap_lookup_cached(vol_omap_root, virtual_oid, xid)?
+            .ok_or(Error::NotFound)?;
+        self.read_cached_node(entry.paddr, false)
+    }
+
     fn fs_lookup_at(
         &self,
         vol_omap_root: u64,
@@ -434,38 +550,26 @@ impl ApfsState {
         target_key: &[u8],
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let mut cur_oid = fs_root_oid;
-        let bs = self.container.nx.block_size;
         for _ in 0..16 {
-            let node = read_fs_node_raw(
-                self.raw_dev.as_ref(),
-                self.vol_dev.as_ref(),
-                bs,
-                vol_omap_root,
-                cur_oid,
-                max_xid,
-            )?;
+            let node = self.read_fs_node_cached(vol_omap_root, cur_oid, max_xid)?;
             if node.is_leaf() {
-                for (k, v) in node.records {
-                    match self.cmp_keys(&k, target_key) {
-                        Ordering::Equal => return Ok(Some((k, v))),
-                        Ordering::Greater => break,
-                        Ordering::Less => {}
-                    }
+                let idx = node
+                    .records
+                    .partition_point(|(k, _)| self.cmp_keys(k, target_key) == Ordering::Less);
+                if let Some((k, v)) = node.records.get(idx)
+                    && self.cmp_keys(k, target_key) == Ordering::Equal
+                {
+                    return Ok(Some((k.clone(), v.clone())));
                 }
                 return Ok(None);
             } else {
                 if node.records.is_empty() {
                     return Ok(None);
                 }
-                let mut child_oid = le_u64(&node.records[0].1, 0);
-                for (k, v) in &node.records {
-                    if self.cmp_keys(k, target_key) != Ordering::Greater {
-                        child_oid = le_u64(v, 0);
-                    } else {
-                        break;
-                    }
-                }
-                cur_oid = child_oid;
+                let pos = node
+                    .records
+                    .partition_point(|(k, _)| self.cmp_keys(k, target_key) != Ordering::Greater);
+                cur_oid = le_u64(&node.records[pos.saturating_sub(1)].1, 0);
             }
         }
         Err(Error::Corrupt("APFS FS B-tree depth exceeded".into()))
@@ -525,20 +629,16 @@ impl ApfsState {
         if depth > 16 {
             return Err(Error::Corrupt("APFS FS B-tree depth exceeded".into()));
         }
-        let node = read_fs_node_raw(
-            self.raw_dev.as_ref(),
-            self.vol_dev.as_ref(),
-            self.container.nx.block_size,
-            vol_omap_root,
-            node_oid,
-            max_xid,
-        )?;
+        let node = self.read_fs_node_cached(vol_omap_root, node_oid, max_xid)?;
         if node.is_leaf() {
-            for (k, v) in node.records {
-                let ko = key_obj_id(&k);
-                let kt = key_type(&k);
+            let start = node
+                .records
+                .partition_point(|(k, _)| (key_obj_id(k), key_type(k)) < (obj_id, jtype));
+            for (k, v) in &node.records[start..] {
+                let ko = key_obj_id(k);
+                let kt = key_type(k);
                 if ko == obj_id && kt == jtype {
-                    out.push((k, v));
+                    out.push((k.clone(), v.clone()));
                 } else if (ko, kt) > (obj_id, jtype) {
                     break;
                 }
@@ -548,14 +648,10 @@ impl ApfsState {
         if node.records.is_empty() {
             return Ok(());
         }
-        let mut start_idx = 0usize;
-        for (i, (k, _)) in node.records.iter().enumerate() {
-            if self.cmp_keys(k, start_key) != Ordering::Greater {
-                start_idx = i;
-            } else {
-                break;
-            }
-        }
+        let pos = node
+            .records
+            .partition_point(|(k, _)| self.cmp_keys(k, start_key) != Ordering::Greater);
+        let start_idx = pos.saturating_sub(1);
         for (k, v) in &node.records[start_idx..] {
             let ko = key_obj_id(k);
             let kt = key_type(k);
@@ -1026,7 +1122,7 @@ impl ApfsState {
         if want_alloced > old_alloced {
             let mut rem_blocks = (want_alloced - old_alloced) / bs;
             let mut cur_logical = old_alloced;
-            let zero_blk = vec![0u8; bs as usize];
+            let zero_chunk = vec![0u8; (rem_blocks.min(16) * bs) as usize];
 
             if old_alloced == 0 {
                 txn.fs_put(
@@ -1049,8 +1145,17 @@ impl ApfsState {
                         Err(e) => return Err(e),
                     }
                 };
-                for b in 0..try_cnt {
-                    write_all_at(self.raw_dev.as_ref(), (paddr + b) * bs, &zero_blk)?;
+                let mut zrem = try_cnt;
+                let mut zp = paddr;
+                while zrem > 0 {
+                    let batch = zrem.min(16);
+                    write_all_at(
+                        self.raw_dev.as_ref(),
+                        zp * bs,
+                        &zero_chunk[..(batch * bs) as usize],
+                    )?;
+                    zp += batch;
+                    zrem -= batch;
                 }
                 let ext = ApfsFileExtent {
                     logical_addr: cur_logical,
@@ -1614,6 +1719,7 @@ impl ApfsState {
         self.vol_omap = new_vol_omap_obj;
         self.apsb = ApfsSuperblock::parse(w.apsb.raw)?;
         self.spaceman = Some(w.spaceman);
+        self.node_cache.lock().unwrap().clear();
         Ok(())
     }
 }
@@ -1693,6 +1799,26 @@ impl Filesystem for ApfsFs {
             });
         }
         Ok(entries)
+    }
+
+    fn is_dir_empty(&self, dir: NodeId) -> Result<bool> {
+        let st = self.state.read().unwrap();
+        if st.poisoned {
+            return Err(Error::Io(io::Error::other("APFS filesystem poisoned")));
+        }
+        let ino = st.get_inode(dir)?;
+        if ino.kind() != NodeKind::Dir {
+            return Err(Error::NotDir);
+        }
+        if ino.nchildren_or_nlink == 0 {
+            return Ok(true);
+        }
+        let mut recs = Vec::new();
+        st.fs_scan_obj_type(dir, APFS_TYPE_DIR_REC, &mut recs)?;
+        Ok(!recs
+            .iter()
+            .filter_map(|(k, v)| ApfsDrec::parse(k, v, st.hashed_drec).ok())
+            .any(|d| d.name != "." && d.name != ".."))
     }
 
     fn read(&self, id: NodeId, off: u64, buf: &mut [u8]) -> Result<usize> {
@@ -2266,14 +2392,17 @@ impl Filesystem for ApfsFs {
     }
 
     fn is_disconnected(&self) -> bool {
-        self.state.read().unwrap().raw_dev.is_disconnected()
+        self.raw_dev.is_disconnected()
     }
 
     fn check_online(&self) -> Result<()> {
-        self.state.read().unwrap().raw_dev.check_online()
+        self.raw_dev.check_online()
     }
 
     fn flush(&self) -> Result<()> {
+        if !self.dirty_since_flush.swap(false, AtomicOrdering::AcqRel) {
+            return Ok(());
+        }
         let st = self.state.read().unwrap();
         if st.poisoned || st.read_only {
             return Ok(());

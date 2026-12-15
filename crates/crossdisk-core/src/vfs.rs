@@ -76,6 +76,9 @@ pub trait Filesystem: Send + Sync {
     fn lookup(&self, parent: NodeId, name: &str) -> Result<NodeId>;
     fn getattr(&self, id: NodeId) -> Result<Attr>;
     fn readdir(&self, dir: NodeId) -> Result<Vec<DirEntry>>;
+    fn is_dir_empty(&self, dir: NodeId) -> Result<bool> {
+        Ok(self.readdir(dir)?.is_empty())
+    }
     fn read(&self, id: NodeId, off: u64, buf: &mut [u8]) -> Result<usize>;
     fn readlink(&self, id: NodeId) -> Result<String>;
 

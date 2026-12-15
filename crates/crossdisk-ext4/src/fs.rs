@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crossdisk_core::{
@@ -7,14 +8,18 @@ use crossdisk_core::{
     SetTimes, VolumeInfo, read_exact_at,
 };
 
-use crate::alloc::{AllocIo, alloc_block, alloc_inode, free_block, free_inode, inode_group};
+use crate::alloc::{
+    AllocIo, alloc_block, alloc_blocks_contiguous, alloc_inode, free_block, free_inode,
+    inode_group,
+};
 use crate::dir::{
-    build_single_entry_block, convert_htree_blocks_to_linear, init_new_dir_block,
-    is_valid_dirent_name, kind_to_ft, parse_dir_block_entries, remove_from_block,
-    try_insert_in_block, update_dotdot_in_block,
+    block_has_any_non_dot_entry, build_single_entry_block, convert_htree_blocks_to_linear,
+    find_entry_in_block, init_new_dir_block, is_valid_dirent_name, kind_to_ft,
+    parse_dir_block_entries, remove_from_block, try_insert_in_block, update_dotdot_in_block,
 };
 use crate::extent::{
-    Extent, ExtentIo, collect_all_extents, insert_extent, lookup_extent, truncate_extents,
+    EXT_INIT_MAX_LEN, Extent, ExtentIo, ExtentLookup, collect_all_extents, insert_extent,
+    lookup_extent, lookup_extent_state, truncate_extents,
 };
 use crate::group::GroupDesc;
 use crate::indirect::{lookup_indirect, map_indirect, truncate_indirect};
@@ -29,6 +34,7 @@ pub const EXT4_JOURNAL_INO: u32 = 8;
 struct Ext4State {
     sb: Superblock,
     groups: Vec<GroupDesc>,
+    dirty_groups: BTreeSet<usize>,
     txn: TxnStore,
     read_only: bool,
     has_uncommitted: bool,
@@ -36,15 +42,115 @@ struct Ext4State {
     dirty_journal_replayed: bool,
 }
 
-struct MetaSnapshot {
+struct OpUndo {
     sb: Superblock,
-    groups: Vec<GroupDesc>,
-    dirty_meta: BTreeMap<u64, Vec<u8>>,
     has_uncommitted: bool,
+    dirty_groups: BTreeSet<usize>,
+    groups: HashMap<usize, GroupDesc>,
+}
+
+const MAX_CACHED_DIRS: usize = 128;
+const MAX_CACHED_DIR_ENTRIES: usize = 400_000;
+
+struct CachedDir {
+    entries: HashMap<String, (u32, u32)>, // name -> (ino, logical_blk_idx)
+    insert_hint_blk: u32,
+}
+
+struct DirCache {
+    dirs: HashMap<u32, CachedDir>,
+    order: VecDeque<u32>,
+    total_entries: usize,
+    last_unindexed: u32,
+}
+
+impl DirCache {
+    fn new() -> Self {
+        Self {
+            dirs: HashMap::new(),
+            order: VecDeque::new(),
+            total_entries: 0,
+            last_unindexed: 0,
+        }
+    }
+
+    fn note_unindexed(&mut self, dir_ino: u32) -> bool {
+        if self.last_unindexed == dir_ino {
+            true
+        } else {
+            self.last_unindexed = dir_ino;
+            false
+        }
+    }
+
+    fn lookup(&self, dir_ino: u32, name: &str) -> Option<Option<(u32, u32)>> {
+        self.dirs.get(&dir_ino).map(|d| d.entries.get(name).copied())
+    }
+
+    fn is_empty(&self, dir_ino: u32) -> Option<bool> {
+        self.dirs.get(&dir_ino).map(|d| d.entries.is_empty())
+    }
+
+    fn insert_hint(&self, dir_ino: u32) -> u32 {
+        self.dirs
+            .get(&dir_ino)
+            .map(|d| d.insert_hint_blk)
+            .unwrap_or(0)
+    }
+
+    fn put_dir(&mut self, dir_ino: u32, cached: CachedDir) {
+        let count = cached.entries.len();
+        if count > MAX_CACHED_DIR_ENTRIES {
+            return;
+        }
+        if let Some(old) = self.dirs.remove(&dir_ino) {
+            self.total_entries = self.total_entries.saturating_sub(old.entries.len());
+            self.order.retain(|&id| id != dir_ino);
+        }
+        while (self.dirs.len() >= MAX_CACHED_DIRS
+            || self.total_entries + count > MAX_CACHED_DIR_ENTRIES)
+            && let Some(evict_id) = self.order.pop_front()
+        {
+            if let Some(evicted) = self.dirs.remove(&evict_id) {
+                self.total_entries = self.total_entries.saturating_sub(evicted.entries.len());
+            }
+        }
+        self.total_entries += count;
+        self.dirs.insert(dir_ino, cached);
+        self.order.push_back(dir_ino);
+    }
+
+    fn insert_entry(&mut self, dir_ino: u32, name: String, ino: u32, blk_idx: u32, new_hint: u32) {
+        if let Some(d) = self.dirs.get_mut(&dir_ino) {
+            if d.entries.insert(name, (ino, blk_idx)).is_none() {
+                self.total_entries += 1;
+            }
+            d.insert_hint_blk = new_hint;
+        }
+    }
+
+    fn remove_entry(&mut self, dir_ino: u32, name: &str, blk_idx: u32) {
+        if let Some(d) = self.dirs.get_mut(&dir_ino) {
+            if d.entries.remove(name).is_some() {
+                self.total_entries = self.total_entries.saturating_sub(1);
+            }
+            d.insert_hint_blk = d.insert_hint_blk.min(blk_idx);
+        }
+    }
+
+    fn invalidate(&mut self, dir_ino: u32) {
+        if let Some(old) = self.dirs.remove(&dir_ino) {
+            self.total_entries = self.total_entries.saturating_sub(old.entries.len());
+            self.order.retain(|&id| id != dir_ino);
+        }
+    }
 }
 
 pub struct Ext4Fs {
-    state: Mutex<Ext4State>,
+    dev: Arc<dyn BlockDevice>,
+    needs_flush: AtomicBool,
+    state: RwLock<Ext4State>,
+    dir_cache: Mutex<DirCache>,
 }
 
 impl Ext4Fs {
@@ -166,9 +272,12 @@ impl Ext4Fs {
         }
 
         Ok(Self {
-            state: Mutex::new(Ext4State {
+            dev,
+            needs_flush: AtomicBool::new(false),
+            state: RwLock::new(Ext4State {
                 sb,
                 groups,
+                dirty_groups: BTreeSet::new(),
                 txn,
                 read_only,
                 has_uncommitted: false,
@@ -179,21 +288,22 @@ impl Ext4Fs {
                 },
                 dirty_journal_replayed,
             }),
+            dir_cache: Mutex::new(DirCache::new()),
         })
     }
 
     pub fn set_crash_point(&self, cp: CrashPoint) {
-        self.state.lock().unwrap().txn.crash_point = cp;
+        self.state.write().unwrap().txn.crash_point = cp;
     }
 
     pub fn dirty_journal_replayed(&self) -> bool {
-        self.state.lock().unwrap().dirty_journal_replayed
+        self.state.read().unwrap().dirty_journal_replayed
     }
 }
 
 impl Filesystem for Ext4Fs {
     fn volume(&self) -> VolumeInfo {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let fs_name = if st.sb.has_extents() || st.sb.is_64bit() {
             "Ext4"
         } else if st.sb.has_journal() {
@@ -224,39 +334,54 @@ impl Filesystem for Ext4Fs {
     }
 
     fn lookup(&self, parent: NodeId, name: &str) -> Result<NodeId> {
-        let st = self.state.lock().unwrap();
-        let dir = st.read_inode(parent as u32)?;
+        let p_ino_u32 = parent as u32;
+        if let Some(hit) = self.dir_cache.lock().unwrap().lookup(p_ino_u32, name) {
+            return match hit {
+                Some((ino, _)) => Ok(ino as NodeId),
+                None => Err(Error::NotFound),
+            };
+        }
+        let st = self.state.read().unwrap();
+        let dir = st.read_inode(p_ino_u32)?;
         if (dir.mode & S_IFMT) != S_IFDIR {
             return Err(Error::NotDir);
         }
-        let entries = st.read_dir_entries(&dir)?;
-        for e in entries {
-            if e.name == name {
-                return Ok(e.ino as NodeId);
-            }
+        let should_index = dir.size <= 128 * 1024
+            || self.dir_cache.lock().unwrap().note_unindexed(p_ino_u32);
+        if should_index {
+            let cached = st.build_cached_dir(&dir)?;
+            let found = cached.entries.get(name).map(|&(ino, _)| ino as NodeId);
+            self.dir_cache.lock().unwrap().put_dir(p_ino_u32, cached);
+            return found.ok_or(Error::NotFound);
         }
-        Err(Error::NotFound)
+        match st.find_dir_entry(&dir, name)? {
+            Some((ino, _)) => Ok(ino as NodeId),
+            None => Err(Error::NotFound),
+        }
     }
 
     fn getattr(&self, id: NodeId) -> Result<Attr> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let ino = st.read_inode(id as u32)?;
         ino.to_attr(st.sb.block_size)
     }
 
     fn readdir(&self, dir_id: NodeId) -> Result<Vec<DirEntry>> {
-        let st = self.state.lock().unwrap();
-        let dir = st.read_inode(dir_id as u32)?;
+        let st = self.state.read().unwrap();
+        let dir_u32 = dir_id as u32;
+        let dir = st.read_inode(dir_u32)?;
         if (dir.mode & S_IFMT) != S_IFDIR {
             return Err(Error::NotDir);
         }
-        let raw_entries = st.read_dir_entries(&dir)?;
+        let (raw_entries, cached) = st.read_dir_entries_with_blocks(&dir)?;
+        self.dir_cache.lock().unwrap().put_dir(dir_u32, cached);
         let mut out = Vec::with_capacity(raw_entries.len());
+        let mut inode_blk_cache: HashMap<u64, Vec<u8>> = HashMap::new();
         for e in raw_entries {
             if e.name == "." || e.name == ".." {
                 continue;
             }
-            if let Ok(child) = st.read_inode(e.ino)
+            if let Ok(child) = st.read_inode_cached(e.ino, &mut inode_blk_cache)
                 && let Ok(attr) = child.to_attr(st.sb.block_size)
             {
                 out.push(DirEntry {
@@ -269,8 +394,21 @@ impl Filesystem for Ext4Fs {
         Ok(out)
     }
 
+    fn is_dir_empty(&self, dir_id: NodeId) -> Result<bool> {
+        let dir_u32 = dir_id as u32;
+        if let Some(empty) = self.dir_cache.lock().unwrap().is_empty(dir_u32) {
+            return Ok(empty);
+        }
+        let st = self.state.read().unwrap();
+        let dir = st.read_inode(dir_u32)?;
+        if (dir.mode & S_IFMT) != S_IFDIR {
+            return Err(Error::NotDir);
+        }
+        st.is_dir_empty_inode(&dir)
+    }
+
     fn read(&self, id: NodeId, off: u64, buf: &mut [u8]) -> Result<usize> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let ino = st.read_inode(id as u32)?;
         if (ino.mode & S_IFMT) == S_IFDIR {
             return Err(Error::IsDir);
@@ -293,6 +431,64 @@ impl Filesystem for Ext4Fs {
         let want = (ino.size - off).min(buf.len() as u64) as usize;
         let bs = st.sb.block_size as u64;
         let mut copied = 0usize;
+        if ino.uses_extents() {
+            let ro_io = ReadOnlyExtentBridge { txn: &st.txn };
+            let can_direct_read = st.txn.dirty_meta.is_empty();
+            while copied < want {
+                let pos = off + copied as u64;
+                let lblock = (pos / bs) as u32;
+                let in_blk = (pos % bs) as usize;
+                match lookup_extent_state(&ro_io, &st.sb, ino.ino, ino.generation, &ino.block, lblock)? {
+                    ExtentLookup::Mapped {
+                        pblock,
+                        avail_blocks,
+                        unwritten: false,
+                    } => {
+                        let max_run = (avail_blocks as usize * bs as usize) - in_blk;
+                        let n = (want - copied).min(max_run);
+                        if can_direct_read {
+                            read_exact_at(
+                                st.txn.dev.as_ref(),
+                                pblock * bs + in_blk as u64,
+                                &mut buf[copied..copied + n],
+                            )?;
+                        } else {
+                            let mut rem = n;
+                            let mut cur_p = pblock;
+                            let mut cur_in = in_blk;
+                            while rem > 0 {
+                                let step = rem.min(bs as usize - cur_in);
+                                let blk = st.txn.read_fs_block(cur_p)?;
+                                buf[copied..copied + step]
+                                    .copy_from_slice(&blk[cur_in..cur_in + step]);
+                                copied += step;
+                                rem -= step;
+                                cur_p += 1;
+                                cur_in = 0;
+                            }
+                            continue;
+                        }
+                        copied += n;
+                    }
+                    ExtentLookup::Mapped { unwritten: true, .. } => {
+                        let n = (want - copied).min(bs as usize - in_blk);
+                        buf[copied..copied + n].fill(0);
+                        copied += n;
+                    }
+                    ExtentLookup::Hole { hole_blocks } => {
+                        let hole_bytes = (hole_blocks as u64)
+                            .saturating_mul(bs)
+                            .saturating_sub(in_blk as u64)
+                            .min((want - copied) as u64) as usize;
+                        let n = hole_bytes.max((want - copied).min(bs as usize - in_blk));
+                        buf[copied..copied + n].fill(0);
+                        copied += n;
+                    }
+                }
+            }
+            return Ok(copied);
+        }
+
         while copied < want {
             let pos = off + copied as u64;
             let lblock = (pos / bs) as u32;
@@ -313,7 +509,7 @@ impl Filesystem for Ext4Fs {
     }
 
     fn readlink(&self, id: NodeId) -> Result<String> {
-        let st = self.state.lock().unwrap();
+        let st = self.state.read().unwrap();
         let ino = st.read_inode(id as u32)?;
         if (ino.mode & S_IFMT) != S_IFLNK {
             return Err(Error::InvalidName);
@@ -329,7 +525,7 @@ impl Filesystem for Ext4Fs {
     }
 
     fn create(&self, parent: NodeId, name: &str, kind: NodeKind) -> Result<NodeId> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         st.ensure_writable()?;
         if !is_valid_dirent_name(name) {
             return Err(Error::InvalidName);
@@ -337,34 +533,50 @@ impl Filesystem for Ext4Fs {
         if kind == NodeKind::Symlink {
             return Err(Error::Unsupported("creating symlinks".into()));
         }
-        let snap = st.snapshot();
-        let res = (|| -> Result<NodeId> {
-            let mut p_ino = st.read_inode(parent as u32)?;
+        let p_ino_u32 = parent as u32;
+        let (cached_exists, hint_blk) = {
+            let dc = self.dir_cache.lock().unwrap();
+            let exists = dc.lookup(p_ino_u32, name).map(|opt| opt.is_some());
+            (exists, dc.insert_hint(p_ino_u32))
+        };
+        if cached_exists == Some(true) {
+            return Err(Error::Exists);
+        }
+
+        let mut undo = st.begin_op();
+        let res = (|| -> Result<(NodeId, u32, u32)> {
+            let mut p_ino = st.read_inode(p_ino_u32)?;
             if (p_ino.mode & S_IFMT) != S_IFDIR {
                 return Err(Error::NotDir);
             }
-            let existing = st.read_dir_entries(&p_ino)?;
-            if existing.iter().any(|e| e.name == name) {
+            if cached_exists.is_none() && st.find_dir_entry(&p_ino, name)?.is_some() {
                 return Err(Error::Exists);
             }
 
             let goal = inode_group(&st.sb, p_ino.ino);
-            let new_ino_num = st.alloc_inode_txn(goal, kind == NodeKind::Dir)?;
+            let new_ino_num = st.alloc_inode_txn(&mut undo, goal, kind == NodeKind::Dir)?;
             let now = now_unix_ns();
             let mut child = Inode::new_empty(new_ino_num, &st.sb, kind, now, 1);
 
             if kind == NodeKind::Dir {
                 let dir_goal = inode_group(&st.sb, new_ino_num);
-                let dir_blk_num = st.alloc_block_txn(dir_goal)?;
+                let dir_blk_num = st.alloc_block_txn(&mut undo, dir_goal)?;
                 let dir_blk = init_new_dir_block(&st.sb, new_ino_num, p_ino.ino, child.generation);
                 st.txn.stage_meta_block(dir_blk_num, dir_blk);
-                st.map_block_in_inode(&mut child, 0, dir_blk_num)?;
+                st.map_block_in_inode(&mut undo, &mut child, 0, dir_blk_num)?;
                 child.size = st.sb.block_size as u64;
                 child.set_blocks_from_fs_blocks(1, &st.sb);
             }
 
             st.write_inode(&mut child)?;
-            st.add_dir_entry(&mut p_ino, new_ino_num, kind_to_ft(kind), name)?;
+            let (inserted_blk, next_hint) = st.add_dir_entry_with_hint(
+                &mut undo,
+                &mut p_ino,
+                new_ino_num,
+                kind_to_ft(kind),
+                name,
+                hint_blk,
+            )?;
             if kind == NodeKind::Dir {
                 if p_ino.links_count < 65000 {
                     p_ino.links_count += 1;
@@ -376,16 +588,32 @@ impl Filesystem for Ext4Fs {
             p_ino.ctime_ns = now;
             st.write_inode(&mut p_ino)?;
             st.flush_gdt_and_maybe_commit()?;
-            Ok(new_ino_num as NodeId)
+            Ok((new_ino_num as NodeId, inserted_blk, next_hint))
         })();
-        if res.is_err() {
-            st.restore(snap);
+        match res {
+            Ok((new_id, inserted_blk, next_hint)) => {
+                st.finish_op();
+                self.needs_flush
+                    .store(st.has_uncommitted || !st.txn.dirty_meta.is_empty(), Ordering::Release);
+                self.dir_cache.lock().unwrap().insert_entry(
+                    p_ino_u32,
+                    name.to_string(),
+                    new_id as u32,
+                    inserted_blk,
+                    next_hint,
+                );
+                Ok(new_id)
+            }
+            Err(e) => {
+                st.rollback_op(undo);
+                self.dir_cache.lock().unwrap().invalidate(p_ino_u32);
+                Err(e)
+            }
         }
-        res
     }
 
     fn write(&self, id: NodeId, off: u64, data: &[u8]) -> Result<usize> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         st.ensure_writable()?;
         let mut ino = st.read_inode(id as u32)?;
         if (ino.mode & S_IFMT) == S_IFDIR {
@@ -402,8 +630,7 @@ impl Filesystem for Ext4Fs {
         let bs_usize = bs as usize;
         let goal = inode_group(&st.sb, ino.ino);
         let mut written = 0usize;
-        let mut snap = st.snapshot();
-        let mut ino_snap = ino.clone();
+        let mut undo = st.begin_op();
 
         let mut write_err: Option<Error> = None;
         while written < data.len() {
@@ -416,8 +643,109 @@ impl Filesystem for Ext4Fs {
                 }
             };
             let in_blk = (pos % bs) as usize;
-            let chunk = (data.len() - written).min(bs_usize - in_blk);
+            let rem_bytes = data.len() - written;
 
+            if ino.uses_extents() {
+                let state_res = {
+                    let ro_io = ReadOnlyExtentBridge { txn: &st.txn };
+                    lookup_extent_state(&ro_io, &st.sb, ino.ino, ino.generation, &ino.block, lblock)
+                };
+                match state_res {
+                    Ok(ExtentLookup::Hole { hole_blocks })
+                        if in_blk == 0 && rem_bytes >= bs_usize && hole_blocks >= 2 =>
+                    {
+                        let want_blks = (rem_bytes / bs_usize)
+                            .min(hole_blocks as usize)
+                            .min(EXT_INIT_MAX_LEN as usize)
+                            .min(1024) as u32;
+                        let (pblock, got) =
+                            match st.alloc_blocks_contiguous_txn(&mut undo, goal, want_blks) {
+                                Ok(res) => res,
+                                Err(e) => {
+                                    write_err = Some(e);
+                                    break;
+                                }
+                            };
+                        let byte_len = got as usize * bs_usize;
+                        if let Err(e) = st
+                            .txn
+                            .write_data_blocks_contiguous(pblock, &data[written..written + byte_len])
+                        {
+                            write_err = Some(e);
+                            break;
+                        }
+                        if let Err(e) = st.map_extent_in_inode(
+                            &mut undo,
+                            &mut ino,
+                            Extent {
+                                logical: lblock,
+                                len: got as u16,
+                                start: pblock,
+                            },
+                        ) {
+                            st.rollback_op(undo);
+                            return Err(e);
+                        }
+                        let fs_blks = ino.fs_blocks_count(&st.sb) + got as u64;
+                        ino.set_blocks_from_fs_blocks(fs_blks, &st.sb);
+                        written += byte_len;
+
+                        if st.txn.should_auto_commit() {
+                            let new_end = off + written as u64;
+                            if new_end > ino.size {
+                                ino.size = new_end;
+                            }
+                            let now = now_unix_ns();
+                            ino.mtime_ns = now;
+                            ino.ctime_ns = now;
+                            st.write_inode(&mut ino)?;
+                            st.flush_gdt()?;
+                            st.commit_now()?;
+                            undo = st.begin_op();
+                        }
+                        continue;
+                    }
+                    Ok(ExtentLookup::Mapped {
+                        pblock,
+                        avail_blocks,
+                        unwritten: false,
+                    }) if in_blk == 0 && rem_bytes >= bs_usize => {
+                        let want_blks = (rem_bytes / bs_usize).min(avail_blocks as usize);
+                        if want_blks >= 1 {
+                            let byte_len = want_blks * bs_usize;
+                            if let Err(e) = st.txn.write_data_blocks_contiguous(
+                                pblock,
+                                &data[written..written + byte_len],
+                            ) {
+                                write_err = Some(e);
+                                break;
+                            }
+                            written += byte_len;
+                            if st.txn.should_auto_commit() {
+                                let new_end = off + written as u64;
+                                if new_end > ino.size {
+                                    ino.size = new_end;
+                                }
+                                let now = now_unix_ns();
+                                ino.mtime_ns = now;
+                                ino.ctime_ns = now;
+                                st.write_inode(&mut ino)?;
+                                st.flush_gdt()?;
+                                st.commit_now()?;
+                                undo = st.begin_op();
+                            }
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        write_err = Some(e);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            let chunk = rem_bytes.min(bs_usize - in_blk);
             let (pblock, newly_mapped) = match st.lookup_file_block(&ino, lblock) {
                 Ok(Some((pb, false))) => (pb, false),
                 Ok(Some((pb, true))) => {
@@ -427,7 +755,7 @@ impl Filesystem for Ext4Fs {
                         write_err = Some(e);
                         break;
                     }
-                    if let Err(e) = st.convert_unwritten_block(&mut ino, lblock, pb) {
+                    if let Err(e) = st.convert_unwritten_block(&mut undo, &mut ino, lblock, pb) {
                         write_err = Some(e);
                         break;
                     }
@@ -443,12 +771,11 @@ impl Filesystem for Ext4Fs {
                         st.write_inode(&mut ino)?;
                         st.flush_gdt()?;
                         st.commit_now()?;
-                        snap = st.snapshot();
-                        ino_snap = ino.clone();
+                        undo = st.begin_op();
                     }
                     continue;
                 }
-                Ok(None) => match st.alloc_block_txn(goal) {
+                Ok(None) => match st.alloc_block_txn(&mut undo, goal) {
                     Ok(pb) => (pb, true),
                     Err(e) => {
                         write_err = Some(e);
@@ -485,10 +812,8 @@ impl Filesystem for Ext4Fs {
                 break;
             }
             if newly_mapped {
-                if let Err(e) = st.map_block_in_inode(&mut ino, lblock, pblock) {
-                    st.restore(snap);
-                    ino = ino_snap;
-                    let _ = ino;
+                if let Err(e) = st.map_block_in_inode(&mut undo, &mut ino, lblock, pblock) {
+                    st.rollback_op(undo);
                     return Err(e);
                 }
                 let fs_blks = ino.fs_blocks_count(&st.sb) + 1;
@@ -507,13 +832,12 @@ impl Filesystem for Ext4Fs {
                 st.write_inode(&mut ino)?;
                 st.flush_gdt()?;
                 st.commit_now()?;
-                snap = st.snapshot();
-                ino_snap = ino.clone();
+                undo = st.begin_op();
             }
         }
 
         if written == 0 && let Some(e) = write_err {
-            st.restore(snap);
+            st.rollback_op(undo);
             return Err(e);
         }
         if written > 0 {
@@ -527,6 +851,11 @@ impl Filesystem for Ext4Fs {
             st.write_inode(&mut ino)?;
             st.flush_gdt_and_maybe_commit()?;
         }
+        st.finish_op();
+        self.needs_flush.store(
+            st.has_uncommitted || !st.txn.dirty_meta.is_empty() || st.txn.has_dirty_data,
+            Ordering::Release,
+        );
         if let Some(e) = write_err {
             return Err(e);
         }
@@ -534,9 +863,9 @@ impl Filesystem for Ext4Fs {
     }
 
     fn set_len(&self, id: NodeId, len: u64) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         st.ensure_writable()?;
-        let snap = st.snapshot();
+        let mut undo = st.begin_op();
         let res = (|| -> Result<()> {
             let mut ino = st.read_inode(id as u32)?;
             if (ino.mode & S_IFMT) == S_IFDIR {
@@ -553,7 +882,7 @@ impl Filesystem for Ext4Fs {
                     blk[tail_rem..].fill(0);
                     st.txn.write_data_block_in_place(pb, &blk)?;
                 }
-                st.truncate_inode_blocks(&mut ino, keep_blocks)?;
+                st.truncate_inode_blocks(&mut undo, &mut ino, keep_blocks)?;
             }
             ino.size = len;
             let now = now_unix_ns();
@@ -564,15 +893,21 @@ impl Filesystem for Ext4Fs {
             Ok(())
         })();
         if res.is_err() {
-            st.restore(snap);
+            st.rollback_op(undo);
+        } else {
+            st.finish_op();
+            self.needs_flush.store(
+                st.has_uncommitted || !st.txn.dirty_meta.is_empty() || st.txn.has_dirty_data,
+                Ordering::Release,
+            );
         }
         res
     }
 
     fn set_times(&self, id: NodeId, t: SetTimes) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         st.ensure_writable()?;
-        let snap = st.snapshot();
+        let undo = st.begin_op();
         let res = (|| -> Result<()> {
             let mut ino = st.read_inode(id as u32)?;
             if let Some(a) = t.atime_ns {
@@ -592,37 +927,50 @@ impl Filesystem for Ext4Fs {
             Ok(())
         })();
         if res.is_err() {
-            st.restore(snap);
+            st.rollback_op(undo);
+        } else {
+            st.finish_op();
+            self.needs_flush.store(
+                st.has_uncommitted || !st.txn.dirty_meta.is_empty(),
+                Ordering::Release,
+            );
         }
         res
     }
 
     fn remove(&self, parent: NodeId, name: &str) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         st.ensure_writable()?;
         if !is_valid_dirent_name(name) {
             return Err(Error::InvalidName);
         }
-        let snap = st.snapshot();
-        let res = (|| -> Result<()> {
-            let mut p_ino = st.read_inode(parent as u32)?;
+        let p_ino_u32 = parent as u32;
+        let cached_entry = self.dir_cache.lock().unwrap().lookup(p_ino_u32, name);
+        if let Some(None) = cached_entry {
+            return Err(Error::NotFound);
+        }
+
+        let mut undo = st.begin_op();
+        let res = (|| -> Result<(u32, bool, u32)> {
+            let mut p_ino = st.read_inode(p_ino_u32)?;
             if (p_ino.mode & S_IFMT) != S_IFDIR {
                 return Err(Error::NotDir);
             }
-            let entries = st.read_dir_entries(&p_ino)?;
-            let Some(target_ent) = entries.into_iter().find(|e| e.name == name) else {
-                return Err(Error::NotFound);
+            let (target_ino, hint_blk) = match cached_entry {
+                Some(Some((ino, b))) => (ino, Some(b)),
+                Some(None) => return Err(Error::NotFound),
+                None => match st.find_dir_entry(&p_ino, name)? {
+                    Some((ino, b)) => (ino, Some(b)),
+                    None => return Err(Error::NotFound),
+                },
             };
-            let mut child = st.read_inode(target_ent.ino)?;
+            let mut child = st.read_inode(target_ino)?;
             let is_dir = (child.mode & S_IFMT) == S_IFDIR;
-            if is_dir {
-                let sub = st.read_dir_entries(&child)?;
-                if sub.iter().any(|e| e.name != "." && e.name != "..") {
-                    return Err(Error::NotEmpty);
-                }
+            if is_dir && !st.is_dir_empty_inode(&child)? {
+                return Err(Error::NotEmpty);
             }
 
-            st.remove_dir_entry(&mut p_ino, name)?;
+            let removed_blk = st.remove_dir_entry_at(&mut p_ino, name, hint_blk)?;
             let now = now_unix_ns();
             if is_dir {
                 if p_ino.links_count > 1 {
@@ -637,23 +985,39 @@ impl Filesystem for Ext4Fs {
             st.write_inode(&mut p_ino)?;
 
             if child.links_count == 0 {
-                st.truncate_inode_blocks(&mut child, 0)?;
+                st.truncate_inode_blocks(&mut undo, &mut child, 0)?;
                 child.size = 0;
                 child.dtime = now_unix_sec();
                 child.ctime_ns = now;
                 st.write_inode(&mut child)?;
-                st.free_inode_txn(child.ino, is_dir)?;
+                st.free_inode_txn(&mut undo, child.ino, is_dir)?;
             } else {
                 child.ctime_ns = now;
                 st.write_inode(&mut child)?;
             }
             st.flush_gdt_and_maybe_commit()?;
-            Ok(())
+            Ok((target_ino, is_dir, removed_blk))
         })();
-        if res.is_err() {
-            st.restore(snap);
+        match res {
+            Ok((target_ino, is_dir, removed_blk)) => {
+                st.finish_op();
+                self.needs_flush.store(
+                    st.has_uncommitted || !st.txn.dirty_meta.is_empty(),
+                    Ordering::Release,
+                );
+                let mut dc = self.dir_cache.lock().unwrap();
+                dc.remove_entry(p_ino_u32, name, removed_blk);
+                if is_dir {
+                    dc.invalidate(target_ino);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                st.rollback_op(undo);
+                self.dir_cache.lock().unwrap().invalidate(p_ino_u32);
+                Err(e)
+            }
         }
-        res
     }
 
     fn rename(
@@ -664,7 +1028,7 @@ impl Filesystem for Ext4Fs {
         dst_name: &str,
         replace: bool,
     ) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.write().unwrap();
         st.ensure_writable()?;
         if !is_valid_dirent_name(src_name) || !is_valid_dirent_name(dst_name) {
             return Err(Error::InvalidName);
@@ -672,45 +1036,62 @@ impl Filesystem for Ext4Fs {
         if src_parent == dst_parent && src_name == dst_name {
             return Ok(());
         }
-        let snap = st.snapshot();
-        let res = (|| -> Result<()> {
-            let src_p_ino = st.read_inode(src_parent as u32)?;
+        let sp_u32 = src_parent as u32;
+        let dp_u32 = dst_parent as u32;
+        let (src_cached, dst_cached, dst_hint) = {
+            let dc = self.dir_cache.lock().unwrap();
+            (
+                dc.lookup(sp_u32, src_name),
+                dc.lookup(dp_u32, dst_name),
+                dc.insert_hint(dp_u32),
+            )
+        };
+        if let Some(None) = src_cached {
+            return Err(Error::NotFound);
+        }
+
+        let mut undo = st.begin_op();
+        let res = (|| -> Result<(u32, u32, u32, u32)> {
+            let src_p_ino = st.read_inode(sp_u32)?;
             if (src_p_ino.mode & S_IFMT) != S_IFDIR {
                 return Err(Error::NotDir);
             }
-            let src_entries = st.read_dir_entries(&src_p_ino)?;
-            let Some(src_ent) = src_entries.into_iter().find(|e| e.name == src_name) else {
-                return Err(Error::NotFound);
+            let (src_ino, src_blk_hint) = match src_cached {
+                Some(Some((ino, b))) => (ino, Some(b)),
+                _ => match st.find_dir_entry(&src_p_ino, src_name)? {
+                    Some((ino, b)) => (ino, Some(b)),
+                    None => return Err(Error::NotFound),
+                },
             };
-            let mut src_child = st.read_inode(src_ent.ino)?;
+            let mut src_child = st.read_inode(src_ino)?;
             let src_is_dir = (src_child.mode & S_IFMT) == S_IFDIR;
             let src_kind = src_child.kind()?;
 
-            let dst_p_ino = st.read_inode(dst_parent as u32)?;
+            let dst_p_ino = st.read_inode(dp_u32)?;
             if (dst_p_ino.mode & S_IFMT) != S_IFDIR {
                 return Err(Error::NotDir);
             }
-            let dst_entries = st.read_dir_entries(&dst_p_ino)?;
-            if let Some(dst_ent) = dst_entries.into_iter().find(|e| e.name == dst_name) {
+            let dst_found = match dst_cached {
+                Some(opt) => opt,
+                None => st.find_dir_entry(&dst_p_ino, dst_name)?,
+            };
+            if let Some((dst_ino, dst_blk_hint)) = dst_found {
                 if !replace {
                     return Err(Error::Exists);
                 }
-                if dst_ent.ino == src_ent.ino {
-                    return Ok(());
+                if dst_ino == src_ino {
+                    return Ok((src_ino, src_blk_hint.unwrap_or(0), dst_blk_hint, dst_hint));
                 }
-                let mut dst_child = st.read_inode(dst_ent.ino)?;
+                let mut dst_child = st.read_inode(dst_ino)?;
                 let dst_is_dir = (dst_child.mode & S_IFMT) == S_IFDIR;
                 if src_is_dir != dst_is_dir {
                     return Err(if dst_is_dir { Error::IsDir } else { Error::NotDir });
                 }
-                if dst_is_dir {
-                    let sub = st.read_dir_entries(&dst_child)?;
-                    if sub.iter().any(|e| e.name != "." && e.name != "..") {
-                        return Err(Error::NotEmpty);
-                    }
+                if dst_is_dir && !st.is_dir_empty_inode(&dst_child)? {
+                    return Err(Error::NotEmpty);
                 }
-                let mut dp = st.read_inode(dst_parent as u32)?;
-                st.remove_dir_entry(&mut dp, dst_name)?;
+                let mut dp = st.read_inode(dp_u32)?;
+                st.remove_dir_entry_at(&mut dp, dst_name, Some(dst_blk_hint))?;
                 if dst_is_dir {
                     if dp.links_count > 1 {
                         dp.links_count -= 1;
@@ -721,19 +1102,19 @@ impl Filesystem for Ext4Fs {
                 }
                 st.write_inode(&mut dp)?;
                 if dst_child.links_count == 0 {
-                    st.truncate_inode_blocks(&mut dst_child, 0)?;
+                    st.truncate_inode_blocks(&mut undo, &mut dst_child, 0)?;
                     dst_child.size = 0;
                     dst_child.dtime = now_unix_sec();
                     st.write_inode(&mut dst_child)?;
-                    st.free_inode_txn(dst_child.ino, dst_is_dir)?;
+                    st.free_inode_txn(&mut undo, dst_child.ino, dst_is_dir)?;
                 } else {
                     st.write_inode(&mut dst_child)?;
                 }
             }
 
-            let mut sp = st.read_inode(src_parent as u32)?;
-            st.remove_dir_entry(&mut sp, src_name)?;
-            if src_is_dir && src_parent != dst_parent && sp.links_count > 1 {
+            let mut sp = st.read_inode(sp_u32)?;
+            let removed_src_blk = st.remove_dir_entry_at(&mut sp, src_name, src_blk_hint)?;
+            if src_is_dir && sp_u32 != dp_u32 && sp.links_count > 1 {
                 sp.links_count -= 1;
             }
             let now = now_unix_ns();
@@ -741,9 +1122,16 @@ impl Filesystem for Ext4Fs {
             sp.ctime_ns = now;
             st.write_inode(&mut sp)?;
 
-            let mut dp = st.read_inode(dst_parent as u32)?;
-            st.add_dir_entry(&mut dp, src_child.ino, kind_to_ft(src_kind), dst_name)?;
-            if src_is_dir && src_parent != dst_parent {
+            let mut dp = st.read_inode(dp_u32)?;
+            let (inserted_dst_blk, next_hint) = st.add_dir_entry_with_hint(
+                &mut undo,
+                &mut dp,
+                src_child.ino,
+                kind_to_ft(src_kind),
+                dst_name,
+                dst_hint,
+            )?;
+            if src_is_dir && sp_u32 != dp_u32 {
                 if dp.links_count < 65000 {
                     dp.links_count += 1;
                 } else if st.sb.has_dir_nlink() {
@@ -754,35 +1142,67 @@ impl Filesystem for Ext4Fs {
             dp.ctime_ns = now;
             st.write_inode(&mut dp)?;
 
-            if src_is_dir && src_parent != dst_parent {
+            if src_is_dir && sp_u32 != dp_u32 {
                 st.update_dir_dotdot(&mut src_child, dp.ino)?;
             }
             src_child.ctime_ns = now;
             st.write_inode(&mut src_child)?;
             st.flush_gdt_and_maybe_commit()?;
-            Ok(())
+            Ok((src_ino, removed_src_blk, inserted_dst_blk, next_hint))
         })();
-        if res.is_err() {
-            st.restore(snap);
+        match res {
+            Ok((src_ino, removed_src_blk, inserted_dst_blk, next_hint)) => {
+                st.finish_op();
+                self.needs_flush.store(
+                    st.has_uncommitted || !st.txn.dirty_meta.is_empty(),
+                    Ordering::Release,
+                );
+                let mut dc = self.dir_cache.lock().unwrap();
+                dc.remove_entry(sp_u32, src_name, removed_src_blk);
+                dc.insert_entry(
+                    dp_u32,
+                    dst_name.to_string(),
+                    src_ino,
+                    inserted_dst_blk,
+                    next_hint,
+                );
+                Ok(())
+            }
+            Err(e) => {
+                st.rollback_op(undo);
+                let mut dc = self.dir_cache.lock().unwrap();
+                dc.invalidate(sp_u32);
+                dc.invalidate(dp_u32);
+                Err(e)
+            }
         }
-        res
     }
 
     fn is_disconnected(&self) -> bool {
-        self.state.lock().unwrap().txn.dev.is_disconnected()
+        self.dev.is_disconnected()
     }
 
     fn check_online(&self) -> Result<()> {
-        self.state.lock().unwrap().txn.dev.check_online()
+        self.dev.check_online()
     }
 
     fn flush(&self) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        if st.read_only || (!st.has_uncommitted && st.txn.dirty_meta.is_empty()) {
+        if !self.needs_flush.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut st = self.state.write().unwrap();
+        if st.read_only
+            || (!st.has_uncommitted && st.txn.dirty_meta.is_empty() && !st.txn.has_dirty_data)
+        {
+            self.needs_flush.store(false, Ordering::Release);
             return Ok(());
         }
         st.sb.set_wtime(now_unix_sec());
-        st.commit_now()
+        let res = st.commit_now();
+        if res.is_ok() {
+            self.needs_flush.store(false, Ordering::Release);
+        }
+        res
     }
 
     fn unmount(&self) -> Result<()> {
@@ -799,20 +1219,30 @@ impl Ext4State {
         }
     }
 
-    fn snapshot(&self) -> MetaSnapshot {
-        MetaSnapshot {
+    fn begin_op(&mut self) -> OpUndo {
+        self.txn.begin_undo();
+        OpUndo {
             sb: self.sb.clone(),
-            groups: self.groups.clone(),
-            dirty_meta: self.txn.dirty_meta.clone(),
             has_uncommitted: self.has_uncommitted,
+            dirty_groups: self.dirty_groups.clone(),
+            groups: HashMap::new(),
         }
     }
 
-    fn restore(&mut self, snap: MetaSnapshot) {
-        self.sb = snap.sb;
-        self.groups = snap.groups;
-        self.txn.dirty_meta = snap.dirty_meta;
-        self.has_uncommitted = snap.has_uncommitted;
+    fn finish_op(&mut self) {
+        self.txn.finish_undo();
+    }
+
+    fn rollback_op(&mut self, undo: OpUndo) {
+        self.sb = undo.sb;
+        self.has_uncommitted = undo.has_uncommitted;
+        self.dirty_groups = undo.dirty_groups;
+        for (g, old) in undo.groups {
+            if g < self.groups.len() {
+                self.groups[g] = old;
+            }
+        }
+        self.txn.rollback_undo();
     }
 
     fn commit_now(&mut self) -> Result<()> {
@@ -842,6 +1272,24 @@ impl Ext4State {
         read_inode_with(&self.txn, &self.sb, &self.groups, ino)
     }
 
+    fn read_inode_cached(
+        &self,
+        ino: u32,
+        blk_cache: &mut HashMap<u64, Vec<u8>>,
+    ) -> Result<Inode> {
+        let (pblock, in_blk) = self.inode_location(ino)?;
+        if let Some(blk) = blk_cache.get(&pblock) {
+            return Inode::parse(ino, &self.sb, &blk[in_blk..]);
+        }
+        let blk = self.txn.read_fs_block(pblock)?;
+        let res = Inode::parse(ino, &self.sb, &blk[in_blk..]);
+        if blk_cache.len() >= 64 {
+            blk_cache.clear();
+        }
+        blk_cache.insert(pblock, blk);
+        res
+    }
+
     fn write_inode(&mut self, ino: &mut Inode) -> Result<()> {
         ino.sync_raw(&self.sb);
         let (pblock, in_blk) = self.inode_location(ino.ino)?;
@@ -852,13 +1300,19 @@ impl Ext4State {
     }
 
     fn flush_gdt(&mut self) -> Result<()> {
+        if self.dirty_groups.is_empty() {
+            return Ok(());
+        }
         let gdt_start = self.sb.gdt_start_block();
         let desc_sz = self.sb.desc_size as usize;
         let bs = self.sb.block_size as usize;
         let per_blk = bs / desc_sz;
         let total = self.groups.len();
-        let num_gdt_blks = total.div_ceil(per_blk);
-        for b in 0..num_gdt_blks {
+        let mut dirty_blks = BTreeSet::new();
+        for &g in &self.dirty_groups {
+            dirty_blks.insert(g / per_blk);
+        }
+        for b in dirty_blks {
             let pblk = gdt_start + b as u64;
             let mut blk = self.txn.read_fs_block(pblk)?;
             let start_g = b * per_blk;
@@ -869,6 +1323,7 @@ impl Ext4State {
             }
             self.txn.stage_meta_block(pblk, blk);
         }
+        self.dirty_groups.clear();
         Ok(())
     }
 
@@ -882,18 +1337,44 @@ impl Ext4State {
         }
     }
 
-    fn alloc_block_txn(&mut self, goal_group: u32) -> Result<u64> {
-        let mut io = TxnAllocOnly { txn: &mut self.txn };
+    fn alloc_block_txn(&mut self, undo: &mut OpUndo, goal_group: u32) -> Result<u64> {
+        let mut io = TxnAllocOnly {
+            txn: &mut self.txn,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
+        };
         alloc_block(&mut io, &mut self.sb, &mut self.groups, goal_group)
     }
 
-    fn alloc_inode_txn(&mut self, goal_group: u32, is_dir: bool) -> Result<u32> {
-        let mut io = TxnAllocOnly { txn: &mut self.txn };
+    fn alloc_blocks_contiguous_txn(
+        &mut self,
+        undo: &mut OpUndo,
+        goal_group: u32,
+        max_count: u32,
+    ) -> Result<(u64, u32)> {
+        let mut io = TxnAllocOnly {
+            txn: &mut self.txn,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
+        };
+        alloc_blocks_contiguous(&mut io, &mut self.sb, &mut self.groups, goal_group, max_count)
+    }
+
+    fn alloc_inode_txn(&mut self, undo: &mut OpUndo, goal_group: u32, is_dir: bool) -> Result<u32> {
+        let mut io = TxnAllocOnly {
+            txn: &mut self.txn,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
+        };
         alloc_inode(&mut io, &mut self.sb, &mut self.groups, goal_group, is_dir)
     }
 
-    fn free_inode_txn(&mut self, ino: u32, was_dir: bool) -> Result<()> {
-        let mut io = TxnAllocOnly { txn: &mut self.txn };
+    fn free_inode_txn(&mut self, undo: &mut OpUndo, ino: u32, was_dir: bool) -> Result<()> {
+        let mut io = TxnAllocOnly {
+            txn: &mut self.txn,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
+        };
         free_inode(&mut io, &mut self.sb, &mut self.groups, ino, was_dir)
     }
 
@@ -906,7 +1387,12 @@ impl Ext4State {
         }
     }
 
-    fn map_block_in_inode(&mut self, ino: &mut Inode, lblock: u32, pblock: u64) -> Result<()> {
+    fn map_extent_in_inode(
+        &mut self,
+        undo: &mut OpUndo,
+        ino: &mut Inode,
+        ext: Extent,
+    ) -> Result<()> {
         let goal = inode_group(&self.sb, ino.ino);
         let mut sb = self.sb.clone();
         let mut groups = std::mem::take(&mut self.groups);
@@ -914,6 +1400,43 @@ impl Ext4State {
             txn: &mut self.txn,
             sb: &mut sb,
             groups: &mut groups,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
+            goal_group: goal,
+        };
+        let meta_delta = insert_extent(
+            &mut io,
+            &self.sb,
+            ino.ino,
+            ino.generation,
+            &mut ino.block,
+            ext,
+        )?;
+        self.sb = sb;
+        self.groups = groups;
+        if meta_delta != 0 {
+            let cur = ino.fs_blocks_count(&self.sb) as i64 + meta_delta;
+            ino.set_blocks_from_fs_blocks(cur.max(0) as u64, &self.sb);
+        }
+        Ok(())
+    }
+
+    fn map_block_in_inode(
+        &mut self,
+        undo: &mut OpUndo,
+        ino: &mut Inode,
+        lblock: u32,
+        pblock: u64,
+    ) -> Result<()> {
+        let goal = inode_group(&self.sb, ino.ino);
+        let mut sb = self.sb.clone();
+        let mut groups = std::mem::take(&mut self.groups);
+        let mut io = TxnBridge {
+            txn: &mut self.txn,
+            sb: &mut sb,
+            groups: &mut groups,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
             goal_group: goal,
         };
         let meta_delta = if ino.uses_extents() {
@@ -942,7 +1465,13 @@ impl Ext4State {
         Ok(())
     }
 
-    fn convert_unwritten_block(&mut self, ino: &mut Inode, lblock: u32, pblock: u64) -> Result<()> {
+    fn convert_unwritten_block(
+        &mut self,
+        undo: &mut OpUndo,
+        ino: &mut Inode,
+        lblock: u32,
+        pblock: u64,
+    ) -> Result<()> {
         // Re-map by clearing/updating extents when hitting an unwritten extent.
         let ro_io = ReadOnlyExtentBridge { txn: &self.txn };
         let exts = collect_all_extents(&ro_io, &self.sb, ino.ino, ino.generation, &ino.block)?;
@@ -983,6 +1512,8 @@ impl Ext4State {
             txn: &mut self.txn,
             sb: &mut sb,
             groups: &mut groups,
+            dirty_groups: &mut self.dirty_groups,
+            undo_groups: &mut undo.groups,
             goal_group: goal,
         };
         // Free old tree meta blocks and rebuild cleanly
@@ -1006,7 +1537,12 @@ impl Ext4State {
         Ok(())
     }
 
-    fn truncate_inode_blocks(&mut self, ino: &mut Inode, keep_blocks: u32) -> Result<()> {
+    fn truncate_inode_blocks(
+        &mut self,
+        undo: &mut OpUndo,
+        ino: &mut Inode,
+        keep_blocks: u32,
+    ) -> Result<()> {
         let goal = inode_group(&self.sb, ino.ino);
         let sb_snap = self.sb.clone();
         let mut sb = self.sb.clone();
@@ -1018,6 +1554,8 @@ impl Ext4State {
                     txn: &mut self.txn,
                     sb: &mut sb,
                     groups: &mut groups,
+                    dirty_groups: &mut self.dirty_groups,
+                    undo_groups: &mut undo.groups,
                     goal_group: goal,
                 };
                 truncate_extents(
@@ -1029,11 +1567,15 @@ impl Ext4State {
                     keep_blocks,
                 )?
             };
-            let mut aio = TxnAllocOnly { txn: &mut self.txn };
+            let mut aio = TxnAllocOnly {
+                txn: &mut self.txn,
+                dirty_groups: &mut self.dirty_groups,
+                undo_groups: &mut undo.groups,
+            };
             for (start, cnt) in ranges {
                 for i in 0..cnt {
                     let pb = start + i as u64;
-                    aio.txn.dirty_meta.remove(&pb);
+                    aio.txn.remove_dirty_meta(pb);
                     free_block(&mut aio, &mut sb, &mut groups, pb)?;
                     freed_data_count += 1;
                 }
@@ -1045,13 +1587,19 @@ impl Ext4State {
                     txn: &mut self.txn,
                     sb: &mut sb,
                     groups: &mut groups,
+                    dirty_groups: &mut self.dirty_groups,
+                    undo_groups: &mut undo.groups,
                     goal_group: goal,
                 };
                 truncate_indirect(&mut io, &sb_snap, &mut ino.block, keep_blocks)?
             };
-            let mut aio = TxnAllocOnly { txn: &mut self.txn };
+            let mut aio = TxnAllocOnly {
+                txn: &mut self.txn,
+                dirty_groups: &mut self.dirty_groups,
+                undo_groups: &mut undo.groups,
+            };
             for pb in blks {
-                aio.txn.dirty_meta.remove(&pb);
+                aio.txn.remove_dirty_meta(pb);
                 free_block(&mut aio, &mut sb, &mut groups, pb)?;
                 freed_data_count += 1;
             }
@@ -1064,25 +1612,91 @@ impl Ext4State {
         Ok(())
     }
 
-    fn read_dir_entries(&self, dir: &Inode) -> Result<Vec<crate::dir::DirEntryRec>> {
+    fn read_dir_entries_with_blocks(
+        &self,
+        dir: &Inode,
+    ) -> Result<(Vec<crate::dir::DirEntryRec>, CachedDir)> {
         let bs = self.sb.block_size as u64;
         let num_blocks = dir.size.div_ceil(bs) as u32;
         let has_htree = dir.has_htree();
         let mut out = Vec::new();
+        let mut map = HashMap::new();
         for idx in 0..num_blocks {
             if let Some((pb, false)) = self.lookup_file_block(dir, idx)? {
                 let blk = self.txn.read_fs_block(pb)?;
-                out.extend(parse_dir_block_entries(
+                let ents = parse_dir_block_entries(
                     &self.sb,
                     dir.ino,
                     dir.generation,
                     idx,
                     has_htree,
                     &blk,
-                )?);
+                )?;
+                for e in &ents {
+                    if e.name != "." && e.name != ".." {
+                        map.insert(e.name.clone(), (e.ino, idx));
+                    }
+                }
+                out.extend(ents);
             }
         }
-        Ok(out)
+        Ok((
+            out,
+            CachedDir {
+                entries: map,
+                insert_hint_blk: 0,
+            },
+        ))
+    }
+
+    fn build_cached_dir(&self, dir: &Inode) -> Result<CachedDir> {
+        let (_, cached) = self.read_dir_entries_with_blocks(dir)?;
+        Ok(cached)
+    }
+
+    fn find_dir_entry(&self, dir: &Inode, name: &str) -> Result<Option<(u32, u32)>> {
+        let bs = self.sb.block_size as u64;
+        let num_blocks = dir.size.div_ceil(bs) as u32;
+        let has_htree = dir.has_htree();
+        for idx in 0..num_blocks {
+            if let Some((pb, false)) = self.lookup_file_block(dir, idx)? {
+                let blk = self.txn.read_fs_block(pb)?;
+                if let Some((ino, _)) = find_entry_in_block(
+                    &self.sb,
+                    dir.ino,
+                    dir.generation,
+                    idx,
+                    has_htree,
+                    &blk,
+                    name,
+                )? {
+                    return Ok(Some((ino, idx)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn is_dir_empty_inode(&self, dir: &Inode) -> Result<bool> {
+        let bs = self.sb.block_size as u64;
+        let num_blocks = dir.size.div_ceil(bs) as u32;
+        let has_htree = dir.has_htree();
+        for idx in 0..num_blocks {
+            if let Some((pb, false)) = self.lookup_file_block(dir, idx)? {
+                let blk = self.txn.read_fs_block(pb)?;
+                if block_has_any_non_dot_entry(
+                    &self.sb,
+                    dir.ino,
+                    dir.generation,
+                    idx,
+                    has_htree,
+                    &blk,
+                )? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn ensure_linear_dir(&mut self, dir: &mut Inode) -> Result<()> {
@@ -1118,17 +1732,20 @@ impl Ext4State {
         Ok(())
     }
 
-    fn add_dir_entry(
+    fn add_dir_entry_with_hint(
         &mut self,
+        undo: &mut OpUndo,
         dir: &mut Inode,
         child_ino: u32,
         file_type: u8,
         name: &str,
-    ) -> Result<()> {
+        hint_blk: u32,
+    ) -> Result<(u32, u32)> {
         self.ensure_linear_dir(dir)?;
         let bs = self.sb.block_size as u64;
         let num_blocks = dir.size.div_ceil(bs) as u32;
-        for idx in 0..num_blocks {
+        let start_blk = hint_blk.min(num_blocks);
+        for idx in start_blk..num_blocks {
             if let Some((pb, false)) = self.lookup_file_block(dir, idx)? {
                 let mut blk = self.txn.read_fs_block(pb)?;
                 if try_insert_in_block(
@@ -1141,12 +1758,29 @@ impl Ext4State {
                     name,
                 )? {
                     self.txn.stage_meta_block(pb, blk);
-                    return Ok(());
+                    return Ok((idx, idx));
+                }
+            }
+        }
+        for idx in 0..start_blk {
+            if let Some((pb, false)) = self.lookup_file_block(dir, idx)? {
+                let mut blk = self.txn.read_fs_block(pb)?;
+                if try_insert_in_block(
+                    &self.sb,
+                    dir.ino,
+                    dir.generation,
+                    &mut blk,
+                    child_ino,
+                    file_type,
+                    name,
+                )? {
+                    self.txn.stage_meta_block(pb, blk);
+                    return Ok((idx, idx));
                 }
             }
         }
         // Need a new directory block
-        let new_pb = self.alloc_block_txn(inode_group(&self.sb, dir.ino))?;
+        let new_pb = self.alloc_block_txn(undo, inode_group(&self.sb, dir.ino))?;
         let blk = build_single_entry_block(
             &self.sb,
             dir.ino,
@@ -1156,24 +1790,42 @@ impl Ext4State {
             name,
         );
         self.txn.stage_meta_block(new_pb, blk);
-        self.map_block_in_inode(dir, num_blocks, new_pb)?;
+        self.map_block_in_inode(undo, dir, num_blocks, new_pb)?;
         dir.size = (num_blocks as u64 + 1) * bs;
         let fs_blks = dir.fs_blocks_count(&self.sb) + 1;
         dir.set_blocks_from_fs_blocks(fs_blks, &self.sb);
-        Ok(())
+        Ok((num_blocks, num_blocks))
     }
 
-    fn remove_dir_entry(&mut self, dir: &mut Inode, name: &str) -> Result<()> {
+    fn remove_dir_entry_at(
+        &mut self,
+        dir: &mut Inode,
+        name: &str,
+        hint_blk: Option<u32>,
+    ) -> Result<u32> {
         self.ensure_linear_dir(dir)?;
         let bs = self.sb.block_size as u64;
         let num_blocks = dir.size.div_ceil(bs) as u32;
+        if let Some(idx) = hint_blk
+            && idx < num_blocks
+            && let Some((pb, false)) = self.lookup_file_block(dir, idx)?
+        {
+            let mut blk = self.txn.read_fs_block(pb)?;
+            if remove_from_block(&self.sb, dir.ino, dir.generation, &mut blk, name)?.is_some() {
+                self.txn.stage_meta_block(pb, blk);
+                return Ok(idx);
+            }
+        }
         for idx in 0..num_blocks {
+            if Some(idx) == hint_blk {
+                continue;
+            }
             if let Some((pb, false)) = self.lookup_file_block(dir, idx)? {
                 let mut blk = self.txn.read_fs_block(pb)?;
                 if remove_from_block(&self.sb, dir.ino, dir.generation, &mut blk, name)?.is_some()
                 {
                     self.txn.stage_meta_block(pb, blk);
-                    return Ok(());
+                    return Ok(idx);
                 }
             }
         }
@@ -1264,6 +1916,8 @@ struct TxnBridge<'a> {
     txn: &'a mut TxnStore,
     sb: &'a mut Superblock,
     groups: &'a mut Vec<GroupDesc>,
+    dirty_groups: &'a mut BTreeSet<usize>,
+    undo_groups: &'a mut HashMap<usize, GroupDesc>,
     goal_group: u32,
 }
 
@@ -1274,6 +1928,12 @@ impl AllocIo for TxnBridge<'_> {
     fn write_block(&mut self, pblock: u64, data: &[u8]) -> Result<()> {
         self.txn.stage_meta_block(pblock, data.to_vec());
         Ok(())
+    }
+    fn mark_group_dirty(&mut self, group: usize, old: &GroupDesc) {
+        self.dirty_groups.insert(group);
+        self.undo_groups
+            .entry(group)
+            .or_insert_with(|| old.clone());
     }
 }
 
@@ -1288,12 +1948,16 @@ impl ExtentIo for TxnBridge<'_> {
     fn alloc_meta_block(&mut self) -> Result<u64> {
         let mut io = TxnAllocOnly {
             txn: self.txn,
+            dirty_groups: self.dirty_groups,
+            undo_groups: self.undo_groups,
         };
         alloc_block(&mut io, self.sb, self.groups, self.goal_group)
     }
     fn free_meta_block(&mut self, pblock: u64) -> Result<()> {
         let mut io = TxnAllocOnly {
             txn: self.txn,
+            dirty_groups: self.dirty_groups,
+            undo_groups: self.undo_groups,
         };
         free_block(&mut io, self.sb, self.groups, pblock)
     }
@@ -1301,6 +1965,8 @@ impl ExtentIo for TxnBridge<'_> {
 
 struct TxnAllocOnly<'a> {
     txn: &'a mut TxnStore,
+    dirty_groups: &'a mut BTreeSet<usize>,
+    undo_groups: &'a mut HashMap<usize, GroupDesc>,
 }
 
 impl AllocIo for TxnAllocOnly<'_> {
@@ -1310,6 +1976,12 @@ impl AllocIo for TxnAllocOnly<'_> {
     fn write_block(&mut self, pblock: u64, data: &[u8]) -> Result<()> {
         self.txn.stage_meta_block(pblock, data.to_vec());
         Ok(())
+    }
+    fn mark_group_dirty(&mut self, group: usize, old: &GroupDesc) {
+        self.dirty_groups.insert(group);
+        self.undo_groups
+            .entry(group)
+            .or_insert_with(|| old.clone());
     }
 }
 
@@ -1363,4 +2035,158 @@ fn now_unix_sec() -> u32 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::superblock::{
+        EXT4_VALID_FS, INCOMPAT_EXTENTS, INCOMPAT_FILETYPE, RO_COMPAT_LARGE_FILE, put_le_u16,
+    };
+    use crossdisk_core::{MemBlockDevice, write_all_at};
+
+    fn make_synthetic_ext2_extents_dev(total_blocks: u64) -> Arc<MemBlockDevice> {
+        let bs = 4096usize;
+        let dev = Arc::new(MemBlockDevice::new(total_blocks as usize * bs, 512, false));
+        let inodes_per_group = 512u32;
+        let itable_blocks = (inodes_per_group as usize * 256) / bs; // 32 blocks
+        let bmap_blk = 2u64;
+        let imap_blk = 3u64;
+        let itable_blk = 4u64;
+        let root_dir_blk = itable_blk + itable_blocks as u64; // block 36
+        let used_blocks = root_dir_blk + 1; // 37 blocks used (0..=36)
+
+        let mut sb_raw = [0u8; 1024];
+        put_le_u32(&mut sb_raw, 0x00, inodes_per_group);
+        put_le_u32(&mut sb_raw, 0x04, total_blocks as u32);
+        put_le_u32(&mut sb_raw, 0x0C, (total_blocks - used_blocks) as u32);
+        put_le_u32(&mut sb_raw, 0x10, inodes_per_group - 11);
+        put_le_u32(&mut sb_raw, 0x14, 0); // first_data_block
+        put_le_u32(&mut sb_raw, 0x18, 2); // log_block_size -> 4096
+        put_le_u32(&mut sb_raw, 0x20, 32768);
+        put_le_u32(&mut sb_raw, 0x28, inodes_per_group);
+        put_le_u16(&mut sb_raw, 0x38, 0xEF53);
+        put_le_u16(&mut sb_raw, 0x3A, EXT4_VALID_FS);
+        put_le_u32(&mut sb_raw, 0x4C, 1); // rev 1
+        put_le_u32(&mut sb_raw, 0x54, 11); // first_ino
+        put_le_u16(&mut sb_raw, 0x58, 256); // inode_size
+        put_le_u32(&mut sb_raw, 0x60, INCOMPAT_FILETYPE | INCOMPAT_EXTENTS);
+        put_le_u32(&mut sb_raw, 0x64, RO_COMPAT_LARGE_FILE);
+        put_le_u16(&mut sb_raw, 0xFE, 32); // desc_size
+        write_all_at(dev.as_ref(), 1024, &sb_raw).unwrap();
+
+        let sb = Superblock::parse(sb_raw).unwrap();
+
+        // GDT at block 1
+        let mut gdt = vec![0u8; bs];
+        put_le_u32(&mut gdt, 0x00, bmap_blk as u32);
+        put_le_u32(&mut gdt, 0x04, imap_blk as u32);
+        put_le_u32(&mut gdt, 0x08, itable_blk as u32);
+        put_le_u16(&mut gdt, 0x0C, (total_blocks - used_blocks) as u16);
+        put_le_u16(&mut gdt, 0x0E, (inodes_per_group - 11) as u16);
+        put_le_u16(&mut gdt, 0x10, 1); // root dir
+        write_all_at(dev.as_ref(), bs as u64, &gdt).unwrap();
+
+        // Block bitmap at block 2: mark blocks 0..used_blocks and >= total_blocks
+        let mut bmap = vec![0u8; bs];
+        for b in 0..used_blocks {
+            bmap[(b / 8) as usize] |= 1 << (b % 8);
+        }
+        for b in total_blocks..(bs as u64 * 8) {
+            bmap[(b / 8) as usize] |= 1 << (b % 8);
+        }
+        write_all_at(dev.as_ref(), bmap_blk * bs as u64, &bmap).unwrap();
+
+        // Inode bitmap at block 3: mark inodes 1..=11 used
+        let mut imap = vec![0u8; bs];
+        for b in 0..11u32 {
+            imap[(b / 8) as usize] |= 1 << (b % 8);
+        }
+        for b in inodes_per_group..(bs as u32 * 8) {
+            imap[(b / 8) as usize] |= 1 << (b % 8);
+        }
+        write_all_at(dev.as_ref(), imap_blk * bs as u64, &imap).unwrap();
+
+        // Root inode (ino 2) at itable_blk
+        let mut root_ino = Inode::new_empty(EXT4_ROOT_INO, &sb, NodeKind::Dir, 1_700_000_000_000_000_000, 1);
+        root_ino.size = bs as u64;
+        root_ino.set_blocks_from_fs_blocks(1, &sb);
+        // 1 extent covering logical 0 -> root_dir_blk
+        put_le_u16(&mut root_ino.block, 2, 1);
+        Extent {
+            logical: 0,
+            len: 1,
+            start: root_dir_blk,
+        }
+        .write_to(&mut root_ino.block[12..24]);
+        root_ino.sync_raw(&sb);
+        let mut it_blk0 = vec![0u8; bs];
+        it_blk0[256..512].copy_from_slice(&root_ino.raw);
+        write_all_at(dev.as_ref(), itable_blk * bs as u64, &it_blk0).unwrap();
+
+        let dir_blk = init_new_dir_block(&sb, EXT4_ROOT_INO, EXT4_ROOT_INO, 1);
+        write_all_at(dev.as_ref(), root_dir_blk * bs as u64, &dir_blk).unwrap();
+        dev
+    }
+
+    #[test]
+    fn ext4_synthetic_bulk_small_files_dir_cache_and_contiguous_io() {
+        let dev = make_synthetic_ext2_extents_dev(512);
+        let fs = Ext4Fs::open(
+            dev,
+            &OpenOptions {
+                writable: true,
+                allow_unjournaled_rw: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let root = fs.root();
+        assert!(fs.is_dir_empty(root).unwrap());
+
+        let sub = fs.create(root, "bulk", NodeKind::Dir).unwrap();
+        assert!(!fs.is_dir_empty(root).unwrap());
+        assert!(fs.is_dir_empty(sub).unwrap());
+
+        // Create 300 small files (spans multiple directory blocks) and exercise DirCache + lookup + readdir.
+        for i in 0..300u32 {
+            let name = format!("small_{i:04}.txt");
+            let id = fs.create(sub, &name, NodeKind::File).unwrap();
+            let payload = format!("payload-{i}");
+            assert_eq!(fs.write(id, 0, payload.as_bytes()).unwrap(), payload.len());
+        }
+        assert!(!fs.is_dir_empty(sub).unwrap());
+        assert_eq!(fs.readdir(sub).unwrap().len(), 300);
+        for i in 0..300u32 {
+            let name = format!("small_{i:04}.txt");
+            let id = fs.lookup(sub, &name).unwrap();
+            let mut buf = vec![0u8; 64];
+            let n = fs.read(id, 0, &mut buf).unwrap();
+            assert_eq!(&buf[..n], format!("payload-{i}").as_bytes());
+        }
+
+        // Contiguous multi-block write + read (128 KiB)
+        let big = fs.create(root, "big.bin", NodeKind::File).unwrap();
+        fs.set_len(big, 128 * 1024).unwrap();
+        let data: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 17 + 3) as u8).collect();
+        assert_eq!(fs.write(big, 0, &data).unwrap(), data.len());
+        let mut out = vec![0u8; data.len()];
+        assert_eq!(fs.read(big, 0, &mut out).unwrap(), data.len());
+        assert_eq!(out, data);
+
+        // Rename and remove all 300 files
+        fs.rename(root, "big.bin", sub, "big_moved.bin", false).unwrap();
+        assert!(matches!(fs.lookup(root, "big.bin"), Err(Error::NotFound)));
+        assert_eq!(fs.lookup(sub, "big_moved.bin").unwrap(), big);
+        fs.remove(sub, "big_moved.bin").unwrap();
+
+        for i in 0..300u32 {
+            let name = format!("small_{i:04}.txt");
+            fs.remove(sub, &name).unwrap();
+        }
+        assert!(fs.is_dir_empty(sub).unwrap());
+        fs.remove(root, "bulk").unwrap();
+        assert!(fs.is_dir_empty(root).unwrap());
+        fs.flush().unwrap();
+    }
 }
