@@ -13,6 +13,20 @@
 
   <!-- Tailwind CSS & Font Awesome -->
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+    };
+    (function () {
+      try {
+        const saved = localStorage.getItem('crossdisk-theme');
+        const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (saved === 'dark' || (!saved && prefersDark)) {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (_) {}
+    })();
+  </script>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer" />
 
   <style>
@@ -33,19 +47,79 @@
       min-height: 100dvh;
     }
 
-    /* Grid & Dot Background Patterns */
-    .bg-grid-pattern {
-      background-size: 36px 36px;
+    /* ================= TECH ENGINEERING BACKGROUNDS ================= */
+
+    /* 1. CAD Blueprint Dual-Scale Grid (Hero) */
+    .bg-tech-blueprint {
+      background-size: 64px 64px, 64px 64px, 16px 16px, 16px 16px;
       background-image:
-        linear-gradient(to right, rgba(226, 232, 240, 0.7) 1px, transparent 1px),
-        linear-gradient(to bottom, rgba(226, 232, 240, 0.7) 1px, transparent 1px);
-      mask-image: radial-gradient(ellipse 80% 70% at 50% 40%, #000 60%, transparent 100%);
-      -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 40%, #000 60%, transparent 100%);
+        linear-gradient(to right, rgba(14, 165, 233, 0.12) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(14, 165, 233, 0.12) 1px, transparent 1px),
+        linear-gradient(to right, rgba(148, 163, 184, 0.14) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.14) 1px, transparent 1px);
+      mask-image: radial-gradient(ellipse 85% 75% at 50% 42%, #000 55%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 85% 75% at 50% 42%, #000 55%, transparent 100%);
+    }
+    html.dark .bg-tech-blueprint {
+      background-image:
+        linear-gradient(to right, rgba(56, 189, 248, 0.14) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(56, 189, 248, 0.14) 1px, transparent 1px),
+        linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
     }
 
-    .bg-dot-pattern {
-      background-image: radial-gradient(rgba(148, 163, 184, 0.35) 1px, transparent 1px);
-      background-size: 22px 22px;
+    /* 2. PCB Circuit Trace SVG Pattern (Download) */
+    .bg-tech-circuit {
+      background-image: url("data:image/svg+xml,%3Csvg width='120' height='120' viewBox='0 0 120 120' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' stroke='rgba(100,116,139,0.22)' stroke-width='1'%3E%3Cpath d='M0 20h35l10 10h25l10-10h40'/%3E%3Cpath d='M0 80h20l15-15h30l15 15h40'/%3E%3Cpath d='M45 0v30M80 0v20M35 80v40M95 65v55'/%3E%3Ccircle cx='35' cy='20' r='2.5' fill='rgba(234,88,12,0.3)'/%3E%3Ccircle cx='80' cy='20' r='2.5' fill='rgba(14,165,233,0.32)'/%3E%3Ccircle cx='65' cy='65' r='2.5' fill='rgba(14,165,233,0.32)'/%3E%3C/g%3E%3C/svg%3E");
+      background-size: 120px 120px;
+    }
+    html.dark .bg-tech-circuit {
+      background-image: url("data:image/svg+xml,%3Csvg width='120' height='120' viewBox='0 0 120 120' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' stroke='rgba(56,189,248,0.12)' stroke-width='1'%3E%3Cpath d='M0 20h35l10 10h25l10-10h40'/%3E%3Cpath d='M0 80h20l15-15h30l15 15h40'/%3E%3Cpath d='M45 0v30M80 0v20M35 80v40M95 65v55'/%3E%3Ccircle cx='35' cy='20' r='2.5' fill='rgba(249,115,22,0.45)'/%3E%3Ccircle cx='80' cy='20' r='2.5' fill='rgba(56,189,248,0.45)'/%3E%3Ccircle cx='65' cy='65' r='2.5' fill='rgba(56,189,248,0.45)'/%3E%3C/g%3E%3C/svg%3E");
+    }
+
+    /* 3. Concentric Disk Platter + Dot Matrix (Support Matrix) */
+    .bg-tech-matrix {
+      background-image:
+        radial-gradient(rgba(100, 116, 139, 0.24) 1px, transparent 1px),
+        repeating-radial-gradient(circle at 50% 50%, transparent 0, transparent 78px, rgba(234, 88, 12, 0.06) 79px, transparent 80px);
+      background-size: 24px 24px, 100% 100%;
+    }
+    html.dark .bg-tech-matrix {
+      background-image:
+        radial-gradient(rgba(148, 163, 184, 0.14) 1px, transparent 1px),
+        repeating-radial-gradient(circle at 50% 50%, transparent 0, transparent 78px, rgba(56, 189, 248, 0.08) 79px, transparent 80px);
+      background-size: 24px 24px, 100% 100%;
+    }
+
+    /* 4. Telemetry Micro-Mesh (Features & Footer) */
+    .bg-tech-mesh {
+      background-image:
+        linear-gradient(135deg, rgba(148, 163, 184, 0.07) 25%, transparent 25%, transparent 50%, rgba(148, 163, 184, 0.07) 50%, rgba(148, 163, 184, 0.07) 75%, transparent 75%, transparent),
+        radial-gradient(rgba(100, 116, 139, 0.22) 1px, transparent 1px);
+      background-size: 48px 48px, 24px 24px;
+    }
+    html.dark .bg-tech-mesh {
+      background-image:
+        linear-gradient(135deg, rgba(56, 189, 248, 0.035) 25%, transparent 25%, transparent 50%, rgba(56, 189, 248, 0.035) 50%, rgba(56, 189, 248, 0.035) 75%, transparent 75%, transparent),
+        radial-gradient(rgba(148, 163, 184, 0.12) 1px, transparent 1px);
+      background-size: 48px 48px, 24px 24px;
+    }
+
+    /* Scanline Sweep Accent */
+    @keyframes techScan {
+      0% { transform: translateY(-100%); opacity: 0; }
+      20% { opacity: 0.55; }
+      80% { opacity: 0.55; }
+      100% { transform: translateY(120vh); opacity: 0; }
+    }
+    .tech-scanline {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 1px;
+      background: linear-gradient(90deg, transparent 0%, rgba(14, 165, 233, 0.45) 35%, rgba(249, 115, 22, 0.55) 65%, transparent 100%);
+      animation: techScan 9s linear infinite;
+      pointer-events: none;
     }
 
     /* Scroll Reveal Animations */
@@ -76,7 +150,7 @@
     .delay-400 { transition-delay: 400ms; }
     .delay-500 { transition-delay: 500ms; }
 
-    /* Ambient Background Blobs */
+    /* Ambient Energy Glows */
     @keyframes blobPulse {
       0%, 100% { transform: translate(-50%, 0) scale(1); }
       50% { transform: translate(-48%, 12px) scale(1.08); }
@@ -148,8 +222,12 @@
     }
 
     .feature-card:hover {
-      box-shadow: 0 20px 38px -12px rgba(15, 23, 42, 0.12);
-      border-color: rgba(254, 215, 170, 0.9);
+      box-shadow: 0 20px 38px -12px rgba(15, 23, 42, 0.14);
+      border-color: rgba(249, 115, 22, 0.45);
+    }
+    html.dark .feature-card:hover {
+      box-shadow: 0 20px 40px -12px rgba(0, 0, 0, 0.55), 0 0 24px -6px rgba(56, 189, 248, 0.22);
+      border-color: rgba(56, 189, 248, 0.45);
     }
     .feature-card .feature-icon {
       transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
@@ -181,37 +259,40 @@
         transform: none !important;
         transition: none !important;
       }
-      .animate-float, .animate-blob-center, .animate-blob-drift, .animate-blob-drift-reverse, .btn-shimmer::after {
+      .animate-float, .animate-blob-center, .animate-blob-drift, .animate-blob-drift-reverse, .btn-shimmer::after, .tech-scanline {
         animation: none !important;
       }
     }
   </style>
 </head>
-<body class="bg-slate-50 text-slate-800 antialiased font-sans selection:bg-orange-600 selection:text-white">
+<body class="bg-slate-50 dark:bg-[#070b14] text-slate-800 dark:text-slate-200 antialiased font-sans selection:bg-orange-600 selection:text-white transition-colors duration-300">
 
   <!-- Fixed Navigation Header -->
-  <header id="main-header" class="animate-header fixed top-0 left-0 right-0 z-50 bg-white/80 backdrop-blur-md border-b border-slate-200/80 transition-all duration-300">
+  <header id="main-header" class="animate-header fixed top-0 left-0 right-0 z-50 bg-white/80 dark:bg-[#070b14]/80 backdrop-blur-md border-b border-slate-200/80 dark:border-slate-800/80 transition-colors duration-300">
     <div class="max-w-6xl mx-auto px-6 h-16 flex justify-between items-center">
       <!-- App Logo & Title -->
-      <a href="#hero" class="group text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2.5">
+      <a href="#hero" class="group text-xl font-bold text-slate-900 dark:text-white tracking-tight flex items-center gap-2.5">
         <img src="favicon.svg" alt="Cross Disk RS" class="w-8 h-8 rounded-lg object-contain transition-transform duration-300 group-hover:scale-110 group-hover:rotate-6" />
-        <span>Cross Disk <span class="text-orange-600">RS</span></span>
+        <span>Cross Disk <span class="text-orange-600 dark:text-orange-500">RS</span></span>
       </a>
 
       <!-- Menu Links -->
-      <nav class="hidden md:flex items-center space-x-6 text-sm font-medium text-slate-600">
-        <a href="#hero" data-nav="hero" class="nav-link relative py-1 text-orange-600 font-semibold hover:text-orange-600 transition">Home</a>
-        <a href="#download" data-nav="download" class="nav-link relative py-1 hover:text-orange-600 transition">Download</a>
-        <a href="#support" data-nav="support" class="nav-link relative py-1 hover:text-orange-600 transition">Filesystems</a>
-        <a href="#features" data-nav="features" class="nav-link relative py-1 hover:text-orange-600 transition">Features</a>
-        <a href="https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE" target="_blank" class="text-slate-700 hover:text-orange-600 font-semibold transition flex items-center gap-1.5">
-          <i class="fa-solid fa-scale-balanced text-xs text-slate-500"></i> GPL-3.0
+      <nav class="hidden md:flex items-center space-x-6 text-sm font-medium text-slate-600 dark:text-slate-300">
+        <a href="#hero" data-nav="hero" class="nav-link relative py-1 text-orange-600 dark:text-orange-400 font-semibold hover:text-orange-600 dark:hover:text-orange-400 transition">Home</a>
+        <a href="#download" data-nav="download" class="nav-link relative py-1 hover:text-orange-600 dark:hover:text-orange-400 transition">Download</a>
+        <a href="#support" data-nav="support" class="nav-link relative py-1 hover:text-orange-600 dark:hover:text-orange-400 transition">Filesystems</a>
+        <a href="#features" data-nav="features" class="nav-link relative py-1 hover:text-orange-600 dark:hover:text-orange-400 transition">Features</a>
+        <a href="https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE" target="_blank" class="text-slate-700 dark:text-slate-300 hover:text-orange-600 dark:hover:text-orange-400 font-semibold transition flex items-center gap-1.5">
+          <i class="fa-solid fa-scale-balanced text-xs text-slate-500 dark:text-slate-400"></i> GPL-3.0
         </a>
       </nav>
 
       <!-- Action Buttons -->
-      <div class="flex items-center space-x-3">
-        <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" title="GitHub Repository" class="text-slate-500 hover:text-slate-900 transition-transform duration-300 hover:scale-110 p-1.5">
+      <div class="flex items-center space-x-2.5">
+        <button id="theme-toggle" type="button" aria-label="Toggle dark mode" title="Toggle Light / Dark mode" class="w-9 h-9 rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-slate-100/80 dark:bg-slate-900/90 text-slate-600 dark:text-amber-300 hover:text-orange-600 dark:hover:text-amber-200 hover:border-slate-300 dark:hover:border-slate-600 flex items-center justify-center transition-all duration-300 active:scale-95">
+          <i id="theme-icon" class="fa-solid fa-moon text-sm"></i>
+        </button>
+        <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" title="GitHub Repository" class="text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white transition-transform duration-300 hover:scale-110 p-1.5">
           <i class="fa-brands fa-github text-xl"></i>
         </a>
         <a href="#download" class="btn-shimmer bg-orange-600 hover:bg-orange-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all duration-300 shadow-sm hover:shadow-md hover:shadow-orange-500/20 active:scale-95">
@@ -222,64 +303,65 @@
   </header>
 
   <!-- Right Side Navigation Dots -->
-  <aside aria-label="Quick navigation" class="fixed right-2.5 sm:right-5 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-2.5 bg-white/75 backdrop-blur-md p-1.5 sm:p-2 rounded-full border border-slate-200/80 shadow-sm transition-transform duration-300 hover:scale-105">
+  <aside aria-label="Quick navigation" class="fixed right-2.5 sm:right-5 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-2.5 bg-white/75 dark:bg-slate-900/75 backdrop-blur-md p-1.5 sm:p-2 rounded-full border border-slate-200/80 dark:border-slate-700/80 shadow-sm transition-all duration-300 hover:scale-105">
     <a href="#hero" data-section="hero" aria-label="Home" class="dot-nav group relative flex items-center justify-center p-1">
-      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/95 dark:bg-slate-800 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm border border-slate-700/60">
         Home
       </span>
       <span class="dot-circle w-2 h-5 rounded-full bg-orange-600 ring-4 ring-orange-600/20 transition-all duration-300"></span>
     </a>
 
     <a href="#download" data-section="download" aria-label="Download" class="dot-nav group relative flex items-center justify-center p-1">
-      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/95 dark:bg-slate-800 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm border border-slate-700/60">
         Download
       </span>
-      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300"></span>
+      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 group-hover:bg-slate-400 transition-all duration-300"></span>
     </a>
 
     <a href="#support" data-section="support" aria-label="Filesystems" class="dot-nav group relative flex items-center justify-center p-1">
-      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/95 dark:bg-slate-800 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm border border-slate-700/60">
         Filesystems
       </span>
-      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300"></span>
+      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 group-hover:bg-slate-400 transition-all duration-300"></span>
     </a>
 
     <a href="#features" data-section="features" aria-label="Features" class="dot-nav group relative flex items-center justify-center p-1">
-      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/95 dark:bg-slate-800 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm border border-slate-700/60">
         Features
       </span>
-      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300"></span>
+      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 group-hover:bg-slate-400 transition-all duration-300"></span>
     </a>
   </aside>
 
   <!-- ================= SECTION 1: HERO ================= -->
-  <section id="hero" class="snap-section relative overflow-hidden bg-white">
-    <div class="absolute inset-0 bg-grid-pattern pointer-events-none"></div>
-    <div class="animate-blob-center absolute -top-24 left-1/2 -translate-x-1/2 w-[560px] h-[320px] bg-gradient-to-tr from-orange-200/55 via-amber-100/45 to-transparent rounded-full blur-3xl pointer-events-none"></div>
-    <div class="animate-blob-center absolute bottom-10 left-1/2 -translate-x-1/2 w-[320px] h-[320px] bg-orange-500/10 rounded-full blur-3xl pointer-events-none"></div>
+  <section id="hero" class="snap-section relative overflow-hidden bg-slate-50 dark:bg-[#070b14] transition-colors duration-300">
+    <div class="absolute inset-0 bg-tech-blueprint pointer-events-none"></div>
+    <div class="tech-scanline"></div>
+    <div class="animate-blob-center absolute -top-24 left-1/2 -translate-x-1/2 w-[620px] h-[340px] bg-gradient-to-tr from-sky-300/35 via-orange-200/35 to-transparent dark:from-sky-500/20 dark:via-orange-500/15 dark:to-transparent rounded-full blur-3xl pointer-events-none"></div>
+    <div class="animate-blob-center absolute bottom-6 left-1/2 -translate-x-1/2 w-[360px] h-[320px] bg-orange-500/10 dark:bg-cyan-500/10 rounded-full blur-3xl pointer-events-none"></div>
 
     <div class="relative z-10 full-screen-section flex flex-col justify-between pt-20 md:pt-24 pb-4 md:pb-8 px-6 max-w-5xl mx-auto text-center">
       <div class="my-auto">
         <div class="reveal-up">
-          <span class="bg-orange-50/90 backdrop-blur-xs text-orange-700 border border-orange-200/80 text-[11px] font-semibold px-3.5 py-1 rounded-full uppercase tracking-wider inline-flex items-center gap-1.5 shadow-2xs">
-            <span class="w-1.5 h-1.5 rounded-full bg-orange-600 animate-ping"></span>
+          <span class="bg-white/80 dark:bg-slate-900/80 backdrop-blur-xs text-orange-700 dark:text-sky-300 border border-orange-200/80 dark:border-sky-500/30 text-[11px] font-mono font-semibold px-3.5 py-1 rounded-full uppercase tracking-wider inline-flex items-center gap-2 shadow-2xs">
+            <span class="w-1.5 h-1.5 rounded-full bg-orange-600 dark:bg-sky-400 animate-ping"></span>
             Open Source • Pure Rust • WinFsp Native
           </span>
         </div>
 
-        <h1 class="reveal-up delay-100 text-3xl sm:text-4xl md:text-6xl font-extrabold text-slate-900 mt-4 md:mt-5 tracking-tight">
-          Mount Linux & macOS Drives on Windows
+        <h1 class="reveal-up delay-100 text-3xl sm:text-4xl md:text-6xl font-extrabold text-slate-900 dark:text-white mt-4 md:mt-5 tracking-tight">
+          Mount Linux &amp; macOS Drives on <span class="bg-gradient-to-r from-orange-600 via-amber-500 to-sky-500 dark:from-orange-400 dark:via-amber-300 dark:to-sky-400 bg-clip-text text-transparent">Windows</span>
         </h1>
 
-        <p class="reveal-up delay-200 text-sm sm:text-base md:text-lg text-slate-600 mt-3 md:mt-4 max-w-2xl mx-auto leading-relaxed">
-          Pure-Rust filesystem driver & native desktop mounter for <strong>Ext2/Ext3/Ext4</strong>, <strong>Apple HFS+/HFSX</strong>, and <strong>Apple APFS</strong> disks or <code class="px-1.5 py-0.5 bg-slate-100 rounded text-xs font-mono text-slate-700">.img</code> / <code class="px-1.5 py-0.5 bg-slate-100 rounded text-xs font-mono text-slate-700">.dmg</code> images — zero VC++ Redistributable, zero WSL2.
+        <p class="reveal-up delay-200 text-sm sm:text-base md:text-lg text-slate-600 dark:text-slate-300 mt-3 md:mt-4 max-w-2xl mx-auto leading-relaxed">
+          Pure-Rust filesystem driver &amp; native desktop mounter for <strong>Ext2/Ext3/Ext4</strong>, <strong>Apple HFS+/HFSX</strong>, and <strong>Apple APFS</strong> disks or <code class="px-1.5 py-0.5 bg-slate-200/70 dark:bg-slate-800 rounded text-xs font-mono text-slate-800 dark:text-sky-300">.img</code> / <code class="px-1.5 py-0.5 bg-slate-200/70 dark:bg-slate-800 rounded text-xs font-mono text-slate-800 dark:text-sky-300">.dmg</code> images — zero VC++ Redistributable, zero WSL2.
         </p>
 
         <div class="reveal-up delay-300 mt-5 md:mt-7 flex flex-wrap justify-center items-center gap-3">
           <a href="#download" class="btn-shimmer inline-flex items-center gap-2.5 px-6 py-3 bg-orange-600 hover:bg-orange-700 text-white text-sm font-semibold rounded-xl shadow-lg shadow-orange-500/25 transition-all duration-300 hover:scale-[1.04] hover:shadow-xl hover:shadow-orange-500/35 active:scale-95">
             <i class="fa-solid fa-download animate-bounce"></i> Download Windows MSI
           </a>
-          <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="inline-flex items-center gap-2 px-5 py-3 bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-sm font-semibold rounded-xl shadow-xs transition-all duration-300 hover:scale-[1.02] active:scale-95">
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="inline-flex items-center gap-2 px-5 py-3 bg-white/90 dark:bg-slate-900/90 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-sm font-semibold rounded-xl shadow-xs transition-all duration-300 hover:scale-[1.02] active:scale-95">
             <i class="fa-brands fa-github text-base"></i> View Source
           </a>
         </div>
@@ -287,10 +369,10 @@
         <!-- 3D Tilt Native Window Mockup -->
         <div class="reveal-scale delay-400 mt-6 md:mt-9 flex justify-center">
           <div class="animate-float w-full max-w-2xl">
-            <div data-tilt data-tilt-max="7" data-tilt-scale="1.02" class="tilt-element text-left bg-[#181c23] text-slate-200 rounded-2xl border border-slate-700/80 shadow-2xl shadow-slate-900/30 overflow-hidden">
+            <div data-tilt data-tilt-max="7" data-tilt-scale="1.02" class="tilt-element text-left bg-[#12161f] text-slate-200 rounded-2xl border border-slate-700/80 dark:border-sky-500/30 shadow-2xl shadow-slate-900/30 dark:shadow-sky-950/60 overflow-hidden">
               <span class="tilt-glare"></span>
               <!-- Titlebar -->
-              <div class="flex items-center justify-between px-4 py-2.5 bg-[#12151b] border-b border-slate-800">
+              <div class="flex items-center justify-between px-4 py-2.5 bg-[#0c0f16] border-b border-slate-800">
                 <div class="flex items-center gap-2">
                   <img src="favicon.svg" alt="" class="w-4 h-4" />
                   <span class="text-xs font-semibold text-slate-200">Cross Disk RS — APFS / HFS+ / Ext2-4 Mounter</span>
@@ -306,8 +388,8 @@
                   <span class="font-semibold text-slate-300"><i class="fa-solid fa-hard-drive mr-1.5 text-orange-400"></i>Disk 1 — NVMe SSD (1/2 supported)</span>
                   <span class="text-[10px] text-emerald-400"><i class="fa-solid fa-shield-halved mr-1"></i>WinFsp Ready</span>
                 </div>
-                <div class="rounded-lg overflow-hidden border border-slate-800 bg-[#1e232c]">
-                  <div class="grid grid-cols-12 px-3 py-1.5 text-slate-400 bg-slate-900/60 border-b border-slate-800 text-[10px] font-sans font-semibold">
+                <div class="rounded-lg overflow-hidden border border-slate-800 bg-[#191f2a]">
+                  <div class="grid grid-cols-12 px-3 py-1.5 text-slate-400 bg-slate-900/70 border-b border-slate-800 text-[10px] font-sans font-semibold">
                     <span class="col-span-2">Part</span>
                     <span class="col-span-2">Size</span>
                     <span class="col-span-2">FS</span>
@@ -335,31 +417,31 @@
         </div>
       </div>
 
-      <a href="#download" class="inline-block text-slate-400 hover:text-orange-600 transition animate-bounce py-1 md:py-2">
+      <a href="#download" class="inline-block text-slate-400 hover:text-orange-600 dark:hover:text-sky-400 transition animate-bounce py-1 md:py-2">
         <i class="fa-solid fa-chevron-down text-sm"></i>
       </a>
     </div>
   </section>
 
   <!-- ================= SECTION 2: DOWNLOAD ================= -->
-  <section id="download" class="snap-section relative overflow-hidden bg-slate-100/90 border-y border-slate-200/80">
-    <div class="absolute inset-0 bg-dot-pattern opacity-75 pointer-events-none"></div>
-    <div class="animate-blob-drift absolute -top-32 -right-32 w-96 h-96 bg-orange-100/70 rounded-full blur-3xl pointer-events-none"></div>
-    <div class="animate-blob-drift-reverse absolute -bottom-32 -left-32 w-96 h-96 bg-blue-100/60 rounded-full blur-3xl pointer-events-none"></div>
+  <section id="download" class="snap-section relative overflow-hidden bg-slate-100/95 dark:bg-[#0b1120] border-y border-slate-200/80 dark:border-slate-800/80 transition-colors duration-300">
+    <div class="absolute inset-0 bg-tech-circuit pointer-events-none"></div>
+    <div class="animate-blob-drift absolute -top-32 -right-32 w-96 h-96 bg-sky-200/45 dark:bg-sky-600/15 rounded-full blur-3xl pointer-events-none"></div>
+    <div class="animate-blob-drift-reverse absolute -bottom-32 -left-32 w-96 h-96 bg-orange-200/45 dark:bg-orange-600/15 rounded-full blur-3xl pointer-events-none"></div>
 
     <div class="relative z-10 full-screen-section flex flex-col justify-between pt-20 pb-4 md:py-20 px-6 max-w-5xl mx-auto">
       <div class="my-auto">
         <div class="reveal-up text-center mb-5 md:mb-8">
-          <span class="text-xs font-bold text-orange-600 uppercase tracking-widest">Get Started</span>
-          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1">Download Cross Disk RS</h2>
-          <p class="text-slate-500 mt-1 text-xs md:text-sm">
-            Official Windows x64 builds published on GitHub Releases <span id="latest-version-badge" class="font-semibold text-orange-600"></span>
+          <span class="text-xs font-mono font-bold text-orange-600 dark:text-sky-400 uppercase tracking-widest">// Get Started</span>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">Download Cross Disk RS</h2>
+          <p class="text-slate-500 dark:text-slate-400 mt-1 text-xs md:text-sm">
+            Official Windows x64 builds published on GitHub Releases <span id="latest-version-badge" class="font-semibold text-orange-600 dark:text-orange-400"></span>
           </p>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
           <!-- Windows MSI -->
-          <a id="dl-msi" href="https://github.com/toanbbpro/Cross_Disk_RS/releases/latest" target="_blank" class="reveal-up delay-75 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-orange-500/70 rounded-xl text-white shadow-md hover:shadow-xl">
+          <a id="dl-msi" href="https://github.com/toanbbpro/Cross_Disk_RS/releases/latest" target="_blank" class="reveal-up delay-75 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 dark:bg-slate-900/90 hover:bg-slate-900 dark:hover:bg-slate-800 border border-slate-800 dark:border-slate-700/80 hover:border-orange-500/70 rounded-xl text-white shadow-md hover:shadow-xl">
             <i class="platform-icon fa-brands fa-windows text-orange-400 text-2xl flex-shrink-0"></i>
             <div class="text-left flex flex-col justify-center">
               <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">WINDOWS x64 INSTALLER</span>
@@ -368,7 +450,7 @@
           </a>
 
           <!-- WinFsp Dependency -->
-          <a href="https://winfsp.dev/rel/" target="_blank" class="reveal-up delay-150 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-sky-500/60 rounded-xl text-white shadow-md hover:shadow-xl">
+          <a href="https://winfsp.dev/rel/" target="_blank" class="reveal-up delay-150 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 dark:bg-slate-900/90 hover:bg-slate-900 dark:hover:bg-slate-800 border border-slate-800 dark:border-slate-700/80 hover:border-sky-500/70 rounded-xl text-white shadow-md hover:shadow-xl">
             <i class="platform-icon fa-solid fa-layer-group text-sky-400 text-2xl flex-shrink-0"></i>
             <div class="text-left flex flex-col justify-center">
               <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">REQUIRED RUNTIME</span>
@@ -377,19 +459,19 @@
           </a>
 
           <!-- All GitHub Releases / CLI -->
-          <a href="https://github.com/toanbbpro/Cross_Disk_RS/releases" target="_blank" class="reveal-up delay-200 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-emerald-500/60 rounded-xl text-white shadow-md hover:shadow-xl">
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/releases" target="_blank" class="reveal-up delay-200 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 dark:bg-slate-900/90 hover:bg-slate-900 dark:hover:bg-slate-800 border border-slate-800 dark:border-slate-700/80 hover:border-emerald-500/70 rounded-xl text-white shadow-md hover:shadow-xl">
             <i class="platform-icon fa-solid fa-terminal text-emerald-400 text-2xl flex-shrink-0"></i>
             <div class="text-left flex flex-col justify-center">
-              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">CHANGELOG & SOURCE</span>
+              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">CHANGELOG &amp; SOURCE</span>
               <span class="text-sm font-bold text-white tracking-tight leading-none mt-1">GitHub Releases</span>
             </div>
           </a>
         </div>
 
         <!-- Admin & CLI Note -->
-        <div class="reveal-up delay-300 mt-5 bg-amber-50/90 backdrop-blur-xs border border-amber-200/90 rounded-xl p-3.5 px-4 flex flex-col gap-2 text-xs shadow-2xs">
-          <div class="flex items-start gap-2.5 text-amber-950">
-            <i class="fa-solid fa-user-shield text-amber-600 text-base mt-0.5"></i>
+        <div class="reveal-up delay-300 mt-5 bg-amber-50/90 dark:bg-amber-950/35 backdrop-blur-xs border border-amber-200/90 dark:border-amber-700/50 rounded-xl p-3.5 px-4 flex flex-col gap-2 text-xs shadow-2xs">
+          <div class="flex items-start gap-2.5 text-amber-950 dark:text-amber-200">
+            <i class="fa-solid fa-user-shield text-amber-600 dark:text-amber-400 text-base mt-0.5"></i>
             <span>
               <strong>Administrator Note:</strong> Reading/mounting raw physical disks (<code class="font-mono">\\.\PhysicalDriveN</code>) on Windows requires <strong>Administrator privileges</strong>. Mounting <code class="font-mono">.img</code> / <code class="font-mono">.dmg</code> disk image files works without elevation.
             </span>
@@ -397,7 +479,7 @@
         </div>
 
         <!-- Quick CLI Example -->
-        <div class="reveal-up delay-400 mt-4 bg-slate-900 text-slate-200 rounded-xl border border-slate-800 p-4 font-mono text-[11px] sm:text-xs overflow-x-auto shadow-md">
+        <div class="reveal-up delay-400 mt-4 bg-slate-950 dark:bg-[#050811] text-slate-200 rounded-xl border border-slate-800 dark:border-slate-800/90 p-4 font-mono text-[11px] sm:text-xs overflow-x-auto shadow-md">
           <div class="text-slate-400 mb-1.5 font-sans font-semibold text-[11px] uppercase tracking-wider">CLI Quick Start (<code class="text-orange-400">crossdisk.exe</code>)</div>
           <div><span class="text-emerald-400">PS&gt;</span> crossdisk.exe list</div>
           <div><span class="text-emerald-400">PS&gt;</span> crossdisk.exe mount --disk 1 --part 2 --drive Z: --rw</div>
@@ -405,65 +487,66 @@
         </div>
       </div>
 
-      <a href="#support" class="text-center text-slate-400 hover:text-orange-600 transition animate-bounce py-1 md:py-2">
+      <a href="#support" class="text-center text-slate-400 hover:text-orange-600 dark:hover:text-sky-400 transition animate-bounce py-1 md:py-2">
         <i class="fa-solid fa-chevron-down text-sm"></i>
       </a>
     </div>
   </section>
 
   <!-- ================= SECTION 3: FILESYSTEM SUPPORT ================= -->
-  <section id="support" class="snap-section relative overflow-hidden bg-white">
-    <div class="animate-blob-center absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[90%] max-w-5xl h-72 bg-gradient-to-r from-orange-100/50 via-amber-100/50 to-sky-100/50 rounded-full blur-3xl pointer-events-none"></div>
+  <section id="support" class="snap-section relative overflow-hidden bg-white dark:bg-[#090e1a] transition-colors duration-300">
+    <div class="absolute inset-0 bg-tech-matrix pointer-events-none"></div>
+    <div class="animate-blob-center absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[90%] max-w-5xl h-72 bg-gradient-to-r from-sky-200/35 via-orange-100/35 to-indigo-200/35 dark:from-sky-500/10 dark:via-orange-500/10 dark:to-indigo-500/10 rounded-full blur-3xl pointer-events-none"></div>
 
     <div class="relative z-10 full-screen-section flex flex-col justify-between pt-20 pb-4 md:py-20 px-6 max-w-6xl mx-auto">
       <div class="my-auto w-full">
         <div class="reveal-up text-center mb-6 md:mb-8">
-          <span class="text-xs font-bold text-orange-600 uppercase tracking-widest">Compatibility</span>
-          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1">Filesystem Support Matrix</h2>
-          <p class="text-slate-500 mt-1 text-xs md:text-sm">Journaled crash-recovery engines implemented from scratch in safe Rust</p>
+          <span class="text-xs font-mono font-bold text-orange-600 dark:text-sky-400 uppercase tracking-widest">// Compatibility</span>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white mt-1">Filesystem Support Matrix</h2>
+          <p class="text-slate-500 dark:text-slate-400 mt-1 text-xs md:text-sm">Journaled crash-recovery engines implemented from scratch in safe Rust</p>
         </div>
 
         <div class="grid md:grid-cols-3 gap-4 mb-5">
           <!-- Ext2/3/4 -->
-          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/90 p-5 rounded-2xl border border-slate-200/80 shadow-sm">
+          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/90 dark:bg-slate-900/85 backdrop-blur-md p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm">
             <div class="tilt-glare"></div>
-            <div class="feature-icon w-10 h-10 bg-orange-50 text-orange-600 border border-orange-100 rounded-xl flex items-center justify-center text-lg mb-3">
+            <div class="feature-icon w-10 h-10 bg-orange-50 dark:bg-orange-500/15 text-orange-600 dark:text-orange-400 border border-orange-100 dark:border-orange-500/30 rounded-xl flex items-center justify-center text-lg mb-3">
               <i class="fa-brands fa-linux"></i>
             </div>
-            <h3 class="text-base font-bold text-slate-900">Linux Ext4 / Ext3 / Ext2</h3>
-            <p class="text-slate-600 text-xs mt-1.5 leading-relaxed">
-              Full Read &amp; Write on Ext4/Ext3 with 2-pass JBD2 journal replay, extent trees, HTree dirs, <code class="font-mono">64bit</code>, and CRC32c <code class="font-mono">metadata_csum</code>. Ext2 defaults Read-Only unless opted in.
+            <h3 class="text-base font-bold text-slate-900 dark:text-white">Linux Ext4 / Ext3 / Ext2</h3>
+            <p class="text-slate-600 dark:text-slate-300 text-xs mt-1.5 leading-relaxed">
+              Full Read &amp; Write on Ext4/Ext3 with 2-pass JBD2 journal replay, extent trees, HTree dirs, <code class="font-mono text-sky-700 dark:text-sky-300">64bit</code>, and CRC32c <code class="font-mono text-sky-700 dark:text-sky-300">metadata_csum</code>. Ext2 defaults Read-Only unless opted in.
             </p>
           </div>
 
           <!-- HFS+ / HFSX -->
-          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/90 p-5 rounded-2xl border border-slate-200/80 shadow-sm">
+          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/90 dark:bg-slate-900/85 backdrop-blur-md p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm">
             <div class="tilt-glare"></div>
-            <div class="feature-icon w-10 h-10 bg-sky-50 text-sky-600 border border-sky-100 rounded-xl flex items-center justify-center text-lg mb-3">
+            <div class="feature-icon w-10 h-10 bg-sky-50 dark:bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-100 dark:border-sky-500/30 rounded-xl flex items-center justify-center text-lg mb-3">
               <i class="fa-solid fa-folder-tree"></i>
             </div>
-            <h3 class="text-base font-bold text-slate-900">Apple HFS+ / HFSX</h3>
-            <p class="text-slate-600 text-xs mt-1.5 leading-relaxed">
-              Read &amp; Write for journaled volumes with <code class="font-mono">JNLx</code> WAL replay, primary + alternate VolumeHeader sync, Extents Overflow B-tree (&gt;8 extents), and NFD/NFC Unicode compare.
+            <h3 class="text-base font-bold text-slate-900 dark:text-white">Apple HFS+ / HFSX</h3>
+            <p class="text-slate-600 dark:text-slate-300 text-xs mt-1.5 leading-relaxed">
+              Read &amp; Write for journaled volumes with <code class="font-mono text-sky-700 dark:text-sky-300">JNLx</code> WAL replay, primary + alternate VolumeHeader sync, Extents Overflow B-tree (&gt;8 extents), and NFD/NFC Unicode compare.
             </p>
           </div>
 
           <!-- APFS -->
-          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/90 p-5 rounded-2xl border border-slate-200/80 shadow-sm">
+          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/90 dark:bg-slate-900/85 backdrop-blur-md p-5 rounded-2xl border border-slate-200/80 dark:border-slate-800 shadow-sm">
             <div class="tilt-glare"></div>
-            <div class="feature-icon w-10 h-10 bg-violet-50 text-violet-600 border border-violet-100 rounded-xl flex items-center justify-center text-lg mb-3">
+            <div class="feature-icon w-10 h-10 bg-violet-50 dark:bg-violet-500/15 text-violet-600 dark:text-violet-400 border border-violet-100 dark:border-violet-500/30 rounded-xl flex items-center justify-center text-lg mb-3">
               <i class="fa-brands fa-apple"></i>
             </div>
-            <h3 class="text-base font-bold text-slate-900">Apple APFS (RO / Encrypted / RW)</h3>
-            <p class="text-slate-600 text-xs mt-1.5 leading-relaxed">
+            <h3 class="text-base font-bold text-slate-900 dark:text-white">Apple APFS (RO / Encrypted / RW)</h3>
+            <p class="text-slate-600 dark:text-slate-300 text-xs mt-1.5 leading-relaxed">
               Read-Only + encrypted volume password unlock via Apple keybag (PBKDF2 + AES-KW + AES-XTS-128). Optional experimental CoW RW with Time Machine &amp; snapshot hard RO safety guards.
             </p>
           </div>
         </div>
 
-        <div class="reveal-up delay-300 overflow-x-auto rounded-2xl border border-slate-200/80 bg-white shadow-xs">
+        <div class="reveal-up delay-300 overflow-x-auto rounded-2xl border border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-slate-900/85 backdrop-blur-md shadow-xs">
           <table class="w-full text-left text-xs">
-            <thead class="bg-slate-50 text-slate-700 border-b border-slate-200">
+            <thead class="bg-slate-50 dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 border-b border-slate-200 dark:border-slate-700/80">
               <tr>
                 <th class="px-4 py-2.5 font-semibold">Filesystem</th>
                 <th class="px-4 py-2.5 font-semibold">Read</th>
@@ -471,35 +554,35 @@
                 <th class="px-4 py-2.5 font-semibold">Recovery &amp; Guards</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-100 text-slate-600">
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800 text-slate-600 dark:text-slate-300">
               <tr>
-                <td class="px-4 py-2.5 font-semibold text-slate-900">Ext4 / Ext3</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">Ext4 / Ext3</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Yes</td>
                 <td class="px-4 py-2.5">JBD2 2-pass replay &amp; ordered-mode chunked journal transactions</td>
               </tr>
               <tr>
-                <td class="px-4 py-2.5 font-semibold text-slate-900">Ext2</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
-                <td class="px-4 py-2.5 text-amber-600 font-semibold">Opt-in</td>
-                <td class="px-4 py-2.5">Defaults Read-Only; synchronous flush with <code class="font-mono">--allow-unjournaled-rw</code></td>
+                <td class="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">Ext2</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-amber-600 dark:text-amber-400 font-semibold">Opt-in</td>
+                <td class="px-4 py-2.5">Defaults Read-Only; synchronous flush with <code class="font-mono text-sky-700 dark:text-sky-300">--allow-unjournaled-rw</code></td>
               </tr>
               <tr>
-                <td class="px-4 py-2.5 font-semibold text-slate-900">HFS+ / HFSX</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Journaled</td>
-                <td class="px-4 py-2.5"><code class="font-mono">JNLx</code> WAL replay; unjournaled volumes default Read-Only</td>
+                <td class="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">HFS+ / HFSX</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Journaled</td>
+                <td class="px-4 py-2.5"><code class="font-mono text-sky-700 dark:text-sky-300">JNLx</code> WAL replay; unjournaled volumes default Read-Only</td>
               </tr>
               <tr>
-                <td class="px-4 py-2.5 font-semibold text-slate-900">APFS (Unencrypted)</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
-                <td class="px-4 py-2.5 text-amber-600 font-semibold">Experimental</td>
-                <td class="px-4 py-2.5">CoW B-trees + 4-step <code class="font-mono">NXSB</code> checkpoint; hard RO lock on Time Machine/snapshots</td>
+                <td class="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">APFS (Unencrypted)</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-amber-600 dark:text-amber-400 font-semibold">Experimental</td>
+                <td class="px-4 py-2.5">CoW B-trees + 4-step <code class="font-mono text-sky-700 dark:text-sky-300">NXSB</code> checkpoint; hard RO lock on Time Machine/snapshots</td>
               </tr>
               <tr>
-                <td class="px-4 py-2.5 font-semibold text-slate-900">APFS (Encrypted)</td>
-                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
-                <td class="px-4 py-2.5 text-slate-400">Read-Only</td>
+                <td class="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">APFS (Encrypted)</td>
+                <td class="px-4 py-2.5 text-emerald-600 dark:text-emerald-400 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-slate-400 dark:text-slate-500">Read-Only</td>
                 <td class="px-4 py-2.5">Password unlock via software keybag (hardware-bound T2/Apple Silicon excluded)</td>
               </tr>
             </tbody>
@@ -507,109 +590,145 @@
         </div>
       </div>
 
-      <a href="#features" class="text-center text-slate-400 hover:text-orange-600 transition animate-bounce py-1 md:py-2">
+      <a href="#features" class="text-center text-slate-400 hover:text-orange-600 dark:hover:text-sky-400 transition animate-bounce py-1 md:py-2">
         <i class="fa-solid fa-chevron-down text-sm"></i>
       </a>
     </div>
   </section>
 
   <!-- ================= SECTION 4: FEATURES & FOOTER ================= -->
-  <section id="features" class="relative overflow-hidden bg-gradient-to-b from-slate-50 via-orange-50/25 to-amber-50/40 border-t border-slate-200/70">
-    <div class="animate-blob-drift absolute top-12 left-10 w-80 h-80 bg-orange-200/30 rounded-full blur-3xl pointer-events-none"></div>
-    <div class="animate-blob-drift-reverse absolute bottom-16 right-10 w-80 h-80 bg-amber-200/30 rounded-full blur-3xl pointer-events-none"></div>
+  <section id="features" class="relative overflow-hidden bg-slate-50 dark:bg-[#060911] border-t border-slate-200/70 dark:border-slate-800/80 transition-colors duration-300">
+    <div class="absolute inset-0 bg-tech-mesh pointer-events-none"></div>
+    <div class="animate-blob-drift absolute top-12 left-10 w-80 h-80 bg-sky-200/35 dark:bg-sky-600/15 rounded-full blur-3xl pointer-events-none"></div>
+    <div class="animate-blob-drift-reverse absolute bottom-16 right-10 w-80 h-80 bg-orange-200/35 dark:bg-orange-600/15 rounded-full blur-3xl pointer-events-none"></div>
 
     <div class="relative z-10 py-20 px-6 max-w-6xl mx-auto">
       <div class="reveal-up text-center mb-8 md:mb-12">
-        <span class="text-xs font-bold text-orange-600 uppercase tracking-widest">Highlights</span>
-        <h2 class="text-2xl sm:text-3xl md:text-4xl font-extrabold text-slate-900 mt-1">Built for Performance &amp; Safety</h2>
-        <p class="text-slate-500 mt-2 text-xs md:text-sm max-w-2xl mx-auto">Engineered natively for Windows Explorer throughput, clean cancellation, and power-loss resilience</p>
+        <span class="text-xs font-mono font-bold text-orange-600 dark:text-sky-400 uppercase tracking-widest">// Architecture</span>
+        <h2 class="text-2xl sm:text-3xl md:text-4xl font-extrabold text-slate-900 dark:text-white mt-1">Built for Performance &amp; Safety</h2>
+        <p class="text-slate-500 dark:text-slate-400 mt-2 text-xs md:text-sm max-w-2xl mx-auto">Engineered natively for Windows Explorer throughput, clean cancellation, and power-loss resilience</p>
       </div>
 
       <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
-        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/85 dark:bg-slate-900/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-slate-200/70 dark:border-slate-800 shadow-sm">
           <div class="tilt-glare"></div>
-          <div class="feature-icon w-10 h-10 bg-orange-50 text-orange-600 border border-orange-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+          <div class="feature-icon w-10 h-10 bg-orange-50 dark:bg-orange-500/15 text-orange-600 dark:text-orange-400 border border-orange-100 dark:border-orange-500/30 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
             <i class="fa-solid fa-feather-pointed"></i>
           </div>
-          <h3 class="text-base font-bold text-slate-900 mb-1">Zero Bloat, Static CRT</h3>
-          <p class="text-slate-600 text-xs leading-relaxed">
-            Compiled with <code class="font-mono">+crt-static</code>. No VC++ Redistributable, no .NET runtime, no WSL2, no Electron/WebView2 — just WinFsp.
+          <h3 class="text-base font-bold text-slate-900 dark:text-white mb-1">Zero Bloat, Static CRT</h3>
+          <p class="text-slate-600 dark:text-slate-300 text-xs leading-relaxed">
+            Compiled with <code class="font-mono text-sky-700 dark:text-sky-300">+crt-static</code>. No VC++ Redistributable, no .NET runtime, no WSL2, no Electron/WebView2 — just WinFsp.
           </p>
         </div>
 
-        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/85 dark:bg-slate-900/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-slate-200/70 dark:border-slate-800 shadow-sm">
           <div class="tilt-glare"></div>
-          <div class="feature-icon w-10 h-10 bg-blue-50 text-blue-600 border border-blue-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+          <div class="feature-icon w-10 h-10 bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 border border-blue-100 dark:border-blue-500/30 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
             <i class="fa-solid fa-plug-circle-check"></i>
           </div>
-          <h3 class="text-base font-bold text-slate-900 mb-1">Persistent Background Mounts</h3>
-          <p class="text-slate-600 text-xs leading-relaxed">
+          <h3 class="text-base font-bold text-slate-900 dark:text-white mb-1">Persistent Background Mounts</h3>
+          <p class="text-slate-600 dark:text-slate-300 text-xs leading-relaxed">
             Mount workers run detached cleanly: drives stay mounted when you close the app window and automatically reattach when reopened.
           </p>
         </div>
 
-        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/85 dark:bg-slate-900/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-slate-200/70 dark:border-slate-800 shadow-sm">
           <div class="tilt-glare"></div>
-          <div class="feature-icon w-10 h-10 bg-emerald-50 text-emerald-600 border border-emerald-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+          <div class="feature-icon w-10 h-10 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-100 dark:border-emerald-500/30 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
             <i class="fa-solid fa-gauge-high"></i>
           </div>
-          <h3 class="text-base font-bold text-slate-900 mb-1">Fast Small-File &amp; Multi-Copy</h3>
-          <p class="text-slate-600 text-xs leading-relaxed">
+          <h3 class="text-base font-bold text-slate-900 dark:text-white mb-1">Fast Small-File &amp; Multi-Copy</h3>
+          <p class="text-slate-600 dark:text-slate-300 text-xs leading-relaxed">
             Batched metadata journal commits, extent/dir caching, and fast cancellation keep Explorer copies responsive even across thousands of small files.
           </p>
         </div>
 
-        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/85 dark:bg-slate-900/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-slate-200/70 dark:border-slate-800 shadow-sm">
           <div class="tilt-glare"></div>
-          <div class="feature-icon w-10 h-10 bg-red-50 text-red-600 border border-red-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+          <div class="feature-icon w-10 h-10 bg-red-50 dark:bg-red-500/15 text-red-600 dark:text-red-400 border border-red-100 dark:border-red-500/30 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
             <i class="fa-solid fa-shield-halved"></i>
           </div>
-          <h3 class="text-base font-bold text-slate-900 mb-1">Hot-Unplug &amp; Crash Watchdog</h3>
-          <p class="text-slate-600 text-xs leading-relaxed">
-            Uses <code class="font-mono">FILE_FLAG_WRITE_THROUGH</code>, volume locking, synchronous flush on handle close, and a 1s USB disconnect watchdog.
+          <h3 class="text-base font-bold text-slate-900 dark:text-white mb-1">Hot-Unplug &amp; Crash Watchdog</h3>
+          <p class="text-slate-600 dark:text-slate-300 text-xs leading-relaxed">
+            Uses <code class="font-mono text-sky-700 dark:text-sky-300">FILE_FLAG_WRITE_THROUGH</code>, volume locking, synchronous flush on handle close, and a 1s USB disconnect watchdog.
           </p>
         </div>
 
-        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/85 dark:bg-slate-900/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-slate-200/70 dark:border-slate-800 shadow-sm">
           <div class="tilt-glare"></div>
-          <div class="feature-icon w-10 h-10 bg-indigo-50 text-indigo-600 border border-indigo-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+          <div class="feature-icon w-10 h-10 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-500/30 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
             <i class="fa-solid fa-arrows-rotate"></i>
           </div>
-          <h3 class="text-base font-bold text-slate-900 mb-1">SHA-256 Verified Auto-Update</h3>
-          <p class="text-slate-600 text-xs leading-relaxed">
+          <h3 class="text-base font-bold text-slate-900 dark:text-white mb-1">SHA-256 Verified Auto-Update</h3>
+          <p class="text-slate-600 dark:text-slate-300 text-xs leading-relaxed">
             In-app popup alerts when a new release arrives, verifies SHA-256 &amp; MSI signatures, and upgrades cleanly while mounted drives keep running.
           </p>
         </div>
 
-        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/85 dark:bg-slate-900/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-slate-200/70 dark:border-slate-800 shadow-sm">
           <div class="tilt-glare"></div>
-          <div class="feature-icon w-10 h-10 bg-amber-50 text-amber-600 border border-amber-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+          <div class="feature-icon w-10 h-10 bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-100 dark:border-amber-500/30 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
             <i class="fa-solid fa-code-branch"></i>
           </div>
-          <h3 class="text-base font-bold text-slate-900 mb-1">GPL-3.0 Open Source</h3>
-          <p class="text-slate-600 text-xs leading-relaxed">
-            Modular Rust workspace (<code class="font-mono">core</code>, <code class="font-mono">ext4</code>, <code class="font-mono">hfs</code>, <code class="font-mono">apfs</code>, <code class="font-mono">winfsp</code>, <code class="font-mono">cli</code>, <code class="font-mono">app</code>) licensed under GNU GPL v3.0.
+          <h3 class="text-base font-bold text-slate-900 dark:text-white mb-1">GPL-3.0 Open Source</h3>
+          <p class="text-slate-600 dark:text-slate-300 text-xs leading-relaxed">
+            Modular Rust workspace (<code class="font-mono text-sky-700 dark:text-sky-300">core</code>, <code class="font-mono text-sky-700 dark:text-sky-300">ext4</code>, <code class="font-mono text-sky-700 dark:text-sky-300">hfs</code>, <code class="font-mono text-sky-700 dark:text-sky-300">apfs</code>, <code class="font-mono text-sky-700 dark:text-sky-300">winfsp</code>, <code class="font-mono text-sky-700 dark:text-sky-300">cli</code>, <code class="font-mono text-sky-700 dark:text-sky-300">app</code>) licensed under GNU GPL v3.0.
           </p>
         </div>
       </div>
 
       <!-- Footer -->
-      <footer class="reveal-up delay-200 w-full py-6 mt-12 md:mt-16 border-t border-slate-200/80 flex flex-col sm:flex-row justify-between items-center text-xs text-slate-500 gap-3">
-        <p>© 2026 Cross Disk RS. Developed by <a href="https://github.com/toanbbpro" target="_blank" class="text-slate-700 font-medium hover:text-orange-600 hover:underline transition">toanbbpro</a>.</p>
+      <footer class="reveal-up delay-200 w-full py-6 mt-12 md:mt-16 border-t border-slate-200/80 dark:border-slate-800 flex flex-col sm:flex-row justify-between items-center text-xs text-slate-500 dark:text-slate-400 gap-3">
+        <p>© 2026 Cross Disk RS. Developed by <a href="https://github.com/toanbbpro" target="_blank" class="text-slate-700 dark:text-slate-200 font-medium hover:text-orange-600 dark:hover:text-orange-400 hover:underline transition">toanbbpro</a>.</p>
         <div class="flex flex-wrap justify-center gap-4 sm:gap-5">
-          <a href="https://toanbbpro.github.io/Cross_Disk_RS/" class="text-orange-600 font-semibold hover:underline">Homepage</a>
-          <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="hover:text-slate-800 transition">GitHub Repo</a>
-          <a href="https://github.com/toanbbpro/Cross_Disk_RS/releases" target="_blank" class="hover:text-slate-800 transition">Releases</a>
-          <a href="https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE" target="_blank" class="hover:text-slate-800 transition">License (GPL-3.0)</a>
-          <a href="https://github.com/toanbbpro/Cross_Disk_RS/issues" target="_blank" class="hover:text-slate-800 transition">Issues / Feedback</a>
+          <a href="https://toanbbpro.github.io/Cross_Disk_RS/" class="text-orange-600 dark:text-orange-400 font-semibold hover:underline">Homepage</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="hover:text-slate-800 dark:hover:text-white transition">GitHub Repo</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/releases" target="_blank" class="hover:text-slate-800 dark:hover:text-white transition">Releases</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE" target="_blank" class="hover:text-slate-800 dark:hover:text-white transition">License (GPL-3.0)</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/issues" target="_blank" class="hover:text-slate-800 dark:hover:text-white transition">Issues / Feedback</a>
         </div>
       </footer>
     </div>
   </section>
 
-  <!-- Animations, 3D Tilt, Navigation Dots & Live GitHub Release Fetch -->
+  <!-- Animations, Dark Mode Toggle, 3D Tilt, Navigation Dots & Live GitHub Release Fetch -->
   <script>
     document.addEventListener('DOMContentLoaded', async () => {
+      // 0. Theme Toggle + System Sync
+      const htmlEl = document.documentElement;
+      const themeToggle = document.getElementById('theme-toggle');
+      const themeIcon = document.getElementById('theme-icon');
+
+      const syncThemeIcon = () => {
+        if (!themeIcon) return;
+        const isDark = htmlEl.classList.contains('dark');
+        themeIcon.className = isDark ? 'fa-solid fa-sun text-sm' : 'fa-solid fa-moon text-sm';
+      };
+      syncThemeIcon();
+
+      if (themeToggle) {
+        themeToggle.addEventListener('click', () => {
+          const nextDark = !htmlEl.classList.contains('dark');
+          htmlEl.classList.toggle('dark', nextDark);
+          try {
+            localStorage.setItem('crossdisk-theme', nextDark ? 'dark' : 'light');
+          } catch (_) {}
+          syncThemeIcon();
+        });
+      }
+
+      if (window.matchMedia) {
+        const mq = window.matchMedia('(prefers-color-scheme: dark)');
+        mq.addEventListener('change', (e) => {
+          try {
+            if (!localStorage.getItem('crossdisk-theme')) {
+              htmlEl.classList.toggle('dark', e.matches);
+              syncThemeIcon();
+            }
+          } catch (_) {}
+        });
+      }
+
       // 1. Scroll Reveal
       const revealElements = document.querySelectorAll('.reveal-up, .reveal-scale');
       const revealObserver = new IntersectionObserver((entries) => {
@@ -650,7 +769,6 @@
       }
 
       // 3. Snap Mode Toggle (mandatory for first 3 sections, none inside features)
-      const htmlEl = document.documentElement;
       const supportSection = document.getElementById('support');
       let snapDisabled = false;
       function setSnapMode(disabled) {
@@ -686,11 +804,13 @@
           const circle = dot.querySelector('.dot-circle');
           circle.className = dot.dataset.section === activeId
             ? 'dot-circle w-2 h-5 rounded-full bg-orange-600 ring-4 ring-orange-600/20 transition-all duration-300'
-            : 'dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300';
+            : 'dot-circle w-2 h-2 rounded-full bg-slate-300 dark:bg-slate-600 group-hover:bg-slate-400 transition-all duration-300';
         });
         navLinks.forEach(link => {
-          link.classList.toggle('text-orange-600', link.dataset.nav === activeId);
-          link.classList.toggle('font-semibold', link.dataset.nav === activeId);
+          const active = link.dataset.nav === activeId;
+          link.classList.toggle('text-orange-600', active);
+          link.classList.toggle('dark:text-orange-400', active);
+          link.classList.toggle('font-semibold', active);
         });
       };
       const sectionObserver = new IntersectionObserver((entries) => {
