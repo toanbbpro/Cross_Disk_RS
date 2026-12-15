@@ -30,7 +30,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use worker::{ManagedMount, MountRequest};
 
 const HOMEPAGE_URL: &str = "https://toanbbpro.github.io/Cross_Disk_RS/";
-const REPO_URL: &str = "https://github.com/toanbbpro/Cross_Disk_RS";
 const AUTHOR_NAME: &str = "toanbbpro";
 const AUTHOR_URL: &str = "https://github.com/toanbbpro";
 const LICENSE_NAME: &str = "GNU GPL v3.0 (GPL-3.0-only)";
@@ -1182,11 +1181,7 @@ impl eframe::App for CrossDiskApp {
                 .resizable(false)
                 .default_width(400.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("Cross Disk RS v{CURRENT_VERSION}"))
-                            .strong()
-                            .size(16.0),
-                    );
+                    ui.label(egui::RichText::new("Cross Disk RS").strong().size(16.0));
                     ui.label(
                         "Pure-Rust APFS / HFS+ / Ext2-4 driver & mounter for Windows (via WinFsp).",
                     );
@@ -1219,16 +1214,6 @@ impl eframe::App for CrossDiskApp {
                             }
                             ui.end_row();
 
-                            ui.strong("Repository:");
-                            if ui
-                                .link("github.com/toanbbpro/Cross_Disk_RS")
-                                .on_hover_text(REPO_URL)
-                                .clicked()
-                            {
-                                open_url_in_browser(REPO_URL);
-                            }
-                            ui.end_row();
-
                             ui.strong("License:");
                             if ui
                                 .link(LICENSE_NAME)
@@ -1240,23 +1225,11 @@ impl eframe::App for CrossDiskApp {
                             ui.end_row();
                         });
                     ui.add_space(10.0);
-                    ui.horizontal(|ui| {
+                    ui.vertical_centered(|ui| {
                         if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Visit Homepage")
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .fill(egui::Color32::from_rgb(28, 96, 168)),
-                            )
+                            .add(egui::Button::new("Close").min_size(egui::vec2(96.0, 26.0)))
                             .clicked()
                         {
-                            open_url_in_browser(HOMEPAGE_URL);
-                        }
-                        if ui.button("Author GitHub").clicked() {
-                            open_url_in_browser(AUTHOR_URL);
-                        }
-                        if ui.button("Close").clicked() {
                             close_clicked = true;
                         }
                     });
