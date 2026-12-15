@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en" class="scroll-smooth">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="X-UA-Compatible" content="IE=Edge" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="description" content="Cross Disk RS — Pure-Rust Windows driver and native app for mounting Linux Ext2/Ext3/Ext4, Apple HFS+/HFSX, and Apple APFS drives & disk images via WinFsp." />
+
+  <meta name="apple-mobile-web-app-title" content="Cross Disk RS" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+
+  <title>Cross Disk RS — APFS / HFS+ / Ext2-4 Mounter for Windows</title>
+
+  <!-- Tailwind CSS & Font Awesome -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" integrity="sha512-iecdLmaskl7CVkqkXNQ/ZH/XLlvWZOJyj7Yy7tcenmpD1ypASozpmT/E0iPtmFIB46ZmdtAc9eNBvH0H/ZpiBw==" crossorigin="anonymous" referrerpolicy="no-referrer" />
+
+  <style>
+    html, body {
+      height: 100%;
+    }
+    html {
+      scroll-behavior: smooth;
+      scroll-snap-type: y mandatory;
+      overscroll-behavior-y: none;
+    }
+    .snap-section {
+      scroll-snap-align: start;
+      scroll-snap-stop: always;
+    }
+    .full-screen-section {
+      min-height: 100vh;
+      min-height: 100dvh;
+    }
+
+    /* Grid & Dot Background Patterns */
+    .bg-grid-pattern {
+      background-size: 36px 36px;
+      background-image:
+        linear-gradient(to right, rgba(226, 232, 240, 0.7) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(226, 232, 240, 0.7) 1px, transparent 1px);
+      mask-image: radial-gradient(ellipse 80% 70% at 50% 40%, #000 60%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 80% 70% at 50% 40%, #000 60%, transparent 100%);
+    }
+
+    .bg-dot-pattern {
+      background-image: radial-gradient(rgba(148, 163, 184, 0.35) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+
+    /* Scroll Reveal Animations */
+    .reveal-up {
+      opacity: 0;
+      transform: translateY(28px);
+      transition: opacity 0.75s cubic-bezier(0.16, 1, 0.3, 1),
+                  transform 0.75s cubic-bezier(0.16, 1, 0.3, 1);
+      will-change: opacity, transform;
+    }
+    .reveal-scale {
+      opacity: 0;
+      transform: scale(0.94) translateY(20px);
+      transition: opacity 0.8s cubic-bezier(0.16, 1, 0.3, 1),
+                  transform 0.8s cubic-bezier(0.16, 1, 0.3, 1);
+      will-change: opacity, transform;
+    }
+    .is-visible {
+      opacity: 1 !important;
+      transform: translate(0, 0) scale(1) !important;
+    }
+
+    .delay-75  { transition-delay: 75ms; }
+    .delay-100 { transition-delay: 100ms; }
+    .delay-150 { transition-delay: 150ms; }
+    .delay-200 { transition-delay: 200ms; }
+    .delay-300 { transition-delay: 300ms; }
+    .delay-400 { transition-delay: 400ms; }
+    .delay-500 { transition-delay: 500ms; }
+
+    /* Ambient Background Blobs */
+    @keyframes blobPulse {
+      0%, 100% { transform: translate(-50%, 0) scale(1); }
+      50% { transform: translate(-48%, 12px) scale(1.08); }
+    }
+    @keyframes blobDrift {
+      0%, 100% { transform: translate(0, 0) scale(1); }
+      33% { transform: translate(18px, -18px) scale(1.06); }
+      66% { transform: translate(-14px, 14px) scale(0.95); }
+    }
+    @keyframes floatSoft {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-7px); }
+    }
+    .animate-blob-center { animation: blobPulse 9s ease-in-out infinite; }
+    .animate-blob-drift { animation: blobDrift 11s ease-in-out infinite; }
+    .animate-blob-drift-reverse { animation: blobDrift 13s ease-in-out infinite reverse; }
+    .animate-float { animation: floatSoft 6s ease-in-out infinite; }
+
+    /* CTA Shimmer */
+    @keyframes shimmerSweep {
+      0% { transform: translateX(-150%) skewX(-20deg); }
+      45%, 100% { transform: translateX(250%) skewX(-20deg); }
+    }
+    .btn-shimmer {
+      position: relative;
+      overflow: hidden;
+    }
+    .btn-shimmer::after {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 45%;
+      height: 100%;
+      background: linear-gradient(to right, transparent, rgba(255, 255, 255, 0.32), transparent);
+      animation: shimmerSweep 4s infinite;
+      pointer-events: none;
+    }
+
+    /* Header Entrance */
+    @keyframes slideDownHeader {
+      from { transform: translateY(-100%); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    .animate-header {
+      animation: slideDownHeader 0.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    /* 3D Tilt & Glare */
+    .tilt-element {
+      position: relative;
+      transform-style: preserve-3d;
+      will-change: transform;
+      transition: transform 0.45s cubic-bezier(0.16, 1, 0.3, 1),
+                  box-shadow 0.35s ease,
+                  border-color 0.35s ease;
+    }
+    .tilt-glare {
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.35s ease;
+      z-index: 20;
+    }
+    .tilt-element:hover .tilt-glare {
+      opacity: 1;
+    }
+
+    .feature-card:hover {
+      box-shadow: 0 20px 38px -12px rgba(15, 23, 42, 0.12);
+      border-color: rgba(254, 215, 170, 0.9);
+    }
+    .feature-card .feature-icon {
+      transition: transform 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
+      transform: translateZ(24px);
+    }
+    .feature-card:hover .feature-icon {
+      transform: translateZ(28px) scale(1.14) rotate(-6deg);
+    }
+
+    .platform-btn {
+      transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1),
+                  box-shadow 0.3s ease,
+                  border-color 0.3s ease,
+                  background-color 0.3s ease;
+    }
+    .platform-btn:hover {
+      transform: translateY(-3px) scale(1.015);
+    }
+    .platform-btn:hover .platform-icon {
+      transform: scale(1.12);
+    }
+    .platform-icon {
+      transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .reveal-up, .reveal-scale {
+        opacity: 1 !important;
+        transform: none !important;
+        transition: none !important;
+      }
+      .animate-float, .animate-blob-center, .animate-blob-drift, .animate-blob-drift-reverse, .btn-shimmer::after {
+        animation: none !important;
+      }
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 antialiased font-sans selection:bg-orange-600 selection:text-white">
+
+  <!-- Fixed Navigation Header -->
+  <header id="main-header" class="animate-header fixed top-0 left-0 right-0 z-50 bg-white/80 backdrop-blur-md border-b border-slate-200/80 transition-all duration-300">
+    <div class="max-w-6xl mx-auto px-6 h-16 flex justify-between items-center">
+      <!-- App Logo & Title -->
+      <a href="#hero" class="group text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2.5">
+        <img src="favicon.svg" alt="Cross Disk RS" class="w-8 h-8 rounded-lg object-contain transition-transform duration-300 group-hover:scale-110 group-hover:rotate-6" />
+        <span>Cross Disk <span class="text-orange-600">RS</span></span>
+      </a>
+
+      <!-- Menu Links -->
+      <nav class="hidden md:flex items-center space-x-6 text-sm font-medium text-slate-600">
+        <a href="#hero" data-nav="hero" class="nav-link relative py-1 text-orange-600 font-semibold hover:text-orange-600 transition">Home</a>
+        <a href="#download" data-nav="download" class="nav-link relative py-1 hover:text-orange-600 transition">Download</a>
+        <a href="#support" data-nav="support" class="nav-link relative py-1 hover:text-orange-600 transition">Filesystems</a>
+        <a href="#features" data-nav="features" class="nav-link relative py-1 hover:text-orange-600 transition">Features</a>
+        <a href="https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE" target="_blank" class="text-slate-700 hover:text-orange-600 font-semibold transition flex items-center gap-1.5">
+          <i class="fa-solid fa-scale-balanced text-xs text-slate-500"></i> GPL-3.0
+        </a>
+      </nav>
+
+      <!-- Action Buttons -->
+      <div class="flex items-center space-x-3">
+        <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" title="GitHub Repository" class="text-slate-500 hover:text-slate-900 transition-transform duration-300 hover:scale-110 p-1.5">
+          <i class="fa-brands fa-github text-xl"></i>
+        </a>
+        <a href="#download" class="btn-shimmer bg-orange-600 hover:bg-orange-700 text-white px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all duration-300 shadow-sm hover:shadow-md hover:shadow-orange-500/20 active:scale-95">
+          Download
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <!-- Right Side Navigation Dots -->
+  <aside aria-label="Quick navigation" class="fixed right-2.5 sm:right-5 top-1/2 -translate-y-1/2 z-40 flex flex-col items-center gap-2.5 bg-white/75 backdrop-blur-md p-1.5 sm:p-2 rounded-full border border-slate-200/80 shadow-sm transition-transform duration-300 hover:scale-105">
+    <a href="#hero" data-section="hero" aria-label="Home" class="dot-nav group relative flex items-center justify-center p-1">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+        Home
+      </span>
+      <span class="dot-circle w-2 h-5 rounded-full bg-orange-600 ring-4 ring-orange-600/20 transition-all duration-300"></span>
+    </a>
+
+    <a href="#download" data-section="download" aria-label="Download" class="dot-nav group relative flex items-center justify-center p-1">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+        Download
+      </span>
+      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300"></span>
+    </a>
+
+    <a href="#support" data-section="support" aria-label="Filesystems" class="dot-nav group relative flex items-center justify-center p-1">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+        Filesystems
+      </span>
+      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300"></span>
+    </a>
+
+    <a href="#features" data-section="features" aria-label="Features" class="dot-nav group relative flex items-center justify-center p-1">
+      <span class="hidden md:block absolute right-8 px-2.5 py-1 rounded-md bg-slate-900/90 text-white text-[11px] font-medium whitespace-nowrap opacity-0 -translate-x-1 group-hover:opacity-100 group-hover:translate-x-0 transition-all pointer-events-none shadow-sm">
+        Features
+      </span>
+      <span class="dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300"></span>
+    </a>
+  </aside>
+
+  <!-- ================= SECTION 1: HERO ================= -->
+  <section id="hero" class="snap-section relative overflow-hidden bg-white">
+    <div class="absolute inset-0 bg-grid-pattern pointer-events-none"></div>
+    <div class="animate-blob-center absolute -top-24 left-1/2 -translate-x-1/2 w-[560px] h-[320px] bg-gradient-to-tr from-orange-200/55 via-amber-100/45 to-transparent rounded-full blur-3xl pointer-events-none"></div>
+    <div class="animate-blob-center absolute bottom-10 left-1/2 -translate-x-1/2 w-[320px] h-[320px] bg-orange-500/10 rounded-full blur-3xl pointer-events-none"></div>
+
+    <div class="relative z-10 full-screen-section flex flex-col justify-between pt-20 md:pt-24 pb-4 md:pb-8 px-6 max-w-5xl mx-auto text-center">
+      <div class="my-auto">
+        <div class="reveal-up">
+          <span class="bg-orange-50/90 backdrop-blur-xs text-orange-700 border border-orange-200/80 text-[11px] font-semibold px-3.5 py-1 rounded-full uppercase tracking-wider inline-flex items-center gap-1.5 shadow-2xs">
+            <span class="w-1.5 h-1.5 rounded-full bg-orange-600 animate-ping"></span>
+            Open Source • Pure Rust • WinFsp Native
+          </span>
+        </div>
+
+        <h1 class="reveal-up delay-100 text-3xl sm:text-4xl md:text-6xl font-extrabold text-slate-900 mt-4 md:mt-5 tracking-tight">
+          Mount Linux & macOS Drives on Windows
+        </h1>
+
+        <p class="reveal-up delay-200 text-sm sm:text-base md:text-lg text-slate-600 mt-3 md:mt-4 max-w-2xl mx-auto leading-relaxed">
+          Pure-Rust filesystem driver & native desktop mounter for <strong>Ext2/Ext3/Ext4</strong>, <strong>Apple HFS+/HFSX</strong>, and <strong>Apple APFS</strong> disks or <code class="px-1.5 py-0.5 bg-slate-100 rounded text-xs font-mono text-slate-700">.img</code> / <code class="px-1.5 py-0.5 bg-slate-100 rounded text-xs font-mono text-slate-700">.dmg</code> images — zero VC++ Redistributable, zero WSL2.
+        </p>
+
+        <div class="reveal-up delay-300 mt-5 md:mt-7 flex flex-wrap justify-center items-center gap-3">
+          <a href="#download" class="btn-shimmer inline-flex items-center gap-2.5 px-6 py-3 bg-orange-600 hover:bg-orange-700 text-white text-sm font-semibold rounded-xl shadow-lg shadow-orange-500/25 transition-all duration-300 hover:scale-[1.04] hover:shadow-xl hover:shadow-orange-500/35 active:scale-95">
+            <i class="fa-solid fa-download animate-bounce"></i> Download Windows MSI
+          </a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="inline-flex items-center gap-2 px-5 py-3 bg-white hover:bg-slate-100 text-slate-800 border border-slate-200 text-sm font-semibold rounded-xl shadow-xs transition-all duration-300 hover:scale-[1.02] active:scale-95">
+            <i class="fa-brands fa-github text-base"></i> View Source
+          </a>
+        </div>
+
+        <!-- 3D Tilt Native Window Mockup -->
+        <div class="reveal-scale delay-400 mt-6 md:mt-9 flex justify-center">
+          <div class="animate-float w-full max-w-2xl">
+            <div data-tilt data-tilt-max="7" data-tilt-scale="1.02" class="tilt-element text-left bg-[#181c23] text-slate-200 rounded-2xl border border-slate-700/80 shadow-2xl shadow-slate-900/30 overflow-hidden">
+              <span class="tilt-glare"></span>
+              <!-- Titlebar -->
+              <div class="flex items-center justify-between px-4 py-2.5 bg-[#12151b] border-b border-slate-800">
+                <div class="flex items-center gap-2">
+                  <img src="favicon.svg" alt="" class="w-4 h-4" />
+                  <span class="text-xs font-semibold text-slate-200">Cross Disk RS — APFS / HFS+ / Ext2-4 Mounter</span>
+                </div>
+                <div class="flex items-center gap-1.5 text-[10px]">
+                  <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">Check for Updates</span>
+                  <span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">About</span>
+                </div>
+              </div>
+              <!-- Simulated Partition Table -->
+              <div class="p-4 text-[11px] sm:text-xs font-mono space-y-2">
+                <div class="text-slate-400 font-sans text-[11px] flex items-center justify-between">
+                  <span class="font-semibold text-slate-300"><i class="fa-solid fa-hard-drive mr-1.5 text-orange-400"></i>Disk 1 — NVMe SSD (1/2 supported)</span>
+                  <span class="text-[10px] text-emerald-400"><i class="fa-solid fa-shield-halved mr-1"></i>WinFsp Ready</span>
+                </div>
+                <div class="rounded-lg overflow-hidden border border-slate-800 bg-[#1e232c]">
+                  <div class="grid grid-cols-12 px-3 py-1.5 text-slate-400 bg-slate-900/60 border-b border-slate-800 text-[10px] font-sans font-semibold">
+                    <span class="col-span-2">Part</span>
+                    <span class="col-span-2">Size</span>
+                    <span class="col-span-2">FS</span>
+                    <span class="col-span-3">Label / Name</span>
+                    <span class="col-span-3">Status / Notes</span>
+                  </div>
+                  <div class="grid grid-cols-12 px-3 py-1.5 text-slate-500 border-b border-slate-800/60">
+                    <span class="col-span-2">GPT #1</span>
+                    <span class="col-span-2">512 MiB</span>
+                    <span class="col-span-2">-</span>
+                    <span class="col-span-3 truncate">EFI System Partition</span>
+                    <span class="col-span-3 truncate">FAT32 — Not supported</span>
+                  </div>
+                  <div class="grid grid-cols-12 px-3 py-1.5 bg-[#1b4674] text-white">
+                    <span class="col-span-2 font-semibold">GPT #2</span>
+                    <span class="col-span-2">465.2 GiB</span>
+                    <span class="col-span-2 text-emerald-300 font-semibold">Ext4</span>
+                    <span class="col-span-3 truncate">Linux rootfs</span>
+                    <span class="col-span-3 truncate text-sky-200">Mounted at Z: (RW)</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <a href="#download" class="inline-block text-slate-400 hover:text-orange-600 transition animate-bounce py-1 md:py-2">
+        <i class="fa-solid fa-chevron-down text-sm"></i>
+      </a>
+    </div>
+  </section>
+
+  <!-- ================= SECTION 2: DOWNLOAD ================= -->
+  <section id="download" class="snap-section relative overflow-hidden bg-slate-100/90 border-y border-slate-200/80">
+    <div class="absolute inset-0 bg-dot-pattern opacity-75 pointer-events-none"></div>
+    <div class="animate-blob-drift absolute -top-32 -right-32 w-96 h-96 bg-orange-100/70 rounded-full blur-3xl pointer-events-none"></div>
+    <div class="animate-blob-drift-reverse absolute -bottom-32 -left-32 w-96 h-96 bg-blue-100/60 rounded-full blur-3xl pointer-events-none"></div>
+
+    <div class="relative z-10 full-screen-section flex flex-col justify-between pt-20 pb-4 md:py-20 px-6 max-w-5xl mx-auto">
+      <div class="my-auto">
+        <div class="reveal-up text-center mb-5 md:mb-8">
+          <span class="text-xs font-bold text-orange-600 uppercase tracking-widest">Get Started</span>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1">Download Cross Disk RS</h2>
+          <p class="text-slate-500 mt-1 text-xs md:text-sm">
+            Official Windows x64 builds published on GitHub Releases <span id="latest-version-badge" class="font-semibold text-orange-600"></span>
+          </p>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
+          <!-- Windows MSI -->
+          <a id="dl-msi" href="https://github.com/toanbbpro/Cross_Disk_RS/releases/latest" target="_blank" class="reveal-up delay-75 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-orange-500/70 rounded-xl text-white shadow-md hover:shadow-xl">
+            <i class="platform-icon fa-brands fa-windows text-orange-400 text-2xl flex-shrink-0"></i>
+            <div class="text-left flex flex-col justify-center">
+              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">WINDOWS x64 INSTALLER</span>
+              <span id="label-msi" class="text-sm font-bold text-white tracking-tight leading-none mt-1">CrossDiskRS (.msi)</span>
+            </div>
+          </a>
+
+          <!-- WinFsp Dependency -->
+          <a href="https://winfsp.dev/rel/" target="_blank" class="reveal-up delay-150 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-sky-500/60 rounded-xl text-white shadow-md hover:shadow-xl">
+            <i class="platform-icon fa-solid fa-layer-group text-sky-400 text-2xl flex-shrink-0"></i>
+            <div class="text-left flex flex-col justify-center">
+              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">REQUIRED RUNTIME</span>
+              <span class="text-sm font-bold text-white tracking-tight leading-none mt-1">WinFsp Driver (x64)</span>
+            </div>
+          </a>
+
+          <!-- All GitHub Releases / CLI -->
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/releases" target="_blank" class="reveal-up delay-200 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 hover:bg-slate-900 border border-slate-800 hover:border-emerald-500/60 rounded-xl text-white shadow-md hover:shadow-xl">
+            <i class="platform-icon fa-solid fa-terminal text-emerald-400 text-2xl flex-shrink-0"></i>
+            <div class="text-left flex flex-col justify-center">
+              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">CHANGELOG & SOURCE</span>
+              <span class="text-sm font-bold text-white tracking-tight leading-none mt-1">GitHub Releases</span>
+            </div>
+          </a>
+        </div>
+
+        <!-- Admin & CLI Note -->
+        <div class="reveal-up delay-300 mt-5 bg-amber-50/90 backdrop-blur-xs border border-amber-200/90 rounded-xl p-3.5 px-4 flex flex-col gap-2 text-xs shadow-2xs">
+          <div class="flex items-start gap-2.5 text-amber-950">
+            <i class="fa-solid fa-user-shield text-amber-600 text-base mt-0.5"></i>
+            <span>
+              <strong>Administrator Note:</strong> Reading/mounting raw physical disks (<code class="font-mono">\\.\PhysicalDriveN</code>) on Windows requires <strong>Administrator privileges</strong>. Mounting <code class="font-mono">.img</code> / <code class="font-mono">.dmg</code> disk image files works without elevation.
+            </span>
+          </div>
+        </div>
+
+        <!-- Quick CLI Example -->
+        <div class="reveal-up delay-400 mt-4 bg-slate-900 text-slate-200 rounded-xl border border-slate-800 p-4 font-mono text-[11px] sm:text-xs overflow-x-auto shadow-md">
+          <div class="text-slate-400 mb-1.5 font-sans font-semibold text-[11px] uppercase tracking-wider">CLI Quick Start (<code class="text-orange-400">crossdisk.exe</code>)</div>
+          <div><span class="text-emerald-400">PS&gt;</span> crossdisk.exe list</div>
+          <div><span class="text-emerald-400">PS&gt;</span> crossdisk.exe mount --disk 1 --part 2 --drive Z: --rw</div>
+          <div><span class="text-emerald-400">PS&gt;</span> crossdisk.exe mount --image .\backup.img --drive X:</div>
+        </div>
+      </div>
+
+      <a href="#support" class="text-center text-slate-400 hover:text-orange-600 transition animate-bounce py-1 md:py-2">
+        <i class="fa-solid fa-chevron-down text-sm"></i>
+      </a>
+    </div>
+  </section>
+
+  <!-- ================= SECTION 3: FILESYSTEM SUPPORT ================= -->
+  <section id="support" class="snap-section relative overflow-hidden bg-white">
+    <div class="animate-blob-center absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[90%] max-w-5xl h-72 bg-gradient-to-r from-orange-100/50 via-amber-100/50 to-sky-100/50 rounded-full blur-3xl pointer-events-none"></div>
+
+    <div class="relative z-10 full-screen-section flex flex-col justify-between pt-20 pb-4 md:py-20 px-6 max-w-6xl mx-auto">
+      <div class="my-auto w-full">
+        <div class="reveal-up text-center mb-6 md:mb-8">
+          <span class="text-xs font-bold text-orange-600 uppercase tracking-widest">Compatibility</span>
+          <h2 class="text-2xl sm:text-3xl font-extrabold text-slate-900 mt-1">Filesystem Support Matrix</h2>
+          <p class="text-slate-500 mt-1 text-xs md:text-sm">Journaled crash-recovery engines implemented from scratch in safe Rust</p>
+        </div>
+
+        <div class="grid md:grid-cols-3 gap-4 mb-5">
+          <!-- Ext2/3/4 -->
+          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/90 p-5 rounded-2xl border border-slate-200/80 shadow-sm">
+            <div class="tilt-glare"></div>
+            <div class="feature-icon w-10 h-10 bg-orange-50 text-orange-600 border border-orange-100 rounded-xl flex items-center justify-center text-lg mb-3">
+              <i class="fa-brands fa-linux"></i>
+            </div>
+            <h3 class="text-base font-bold text-slate-900">Linux Ext4 / Ext3 / Ext2</h3>
+            <p class="text-slate-600 text-xs mt-1.5 leading-relaxed">
+              Full Read &amp; Write on Ext4/Ext3 with 2-pass JBD2 journal replay, extent trees, HTree dirs, <code class="font-mono">64bit</code>, and CRC32c <code class="font-mono">metadata_csum</code>. Ext2 defaults Read-Only unless opted in.
+            </p>
+          </div>
+
+          <!-- HFS+ / HFSX -->
+          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/90 p-5 rounded-2xl border border-slate-200/80 shadow-sm">
+            <div class="tilt-glare"></div>
+            <div class="feature-icon w-10 h-10 bg-sky-50 text-sky-600 border border-sky-100 rounded-xl flex items-center justify-center text-lg mb-3">
+              <i class="fa-solid fa-folder-tree"></i>
+            </div>
+            <h3 class="text-base font-bold text-slate-900">Apple HFS+ / HFSX</h3>
+            <p class="text-slate-600 text-xs mt-1.5 leading-relaxed">
+              Read &amp; Write for journaled volumes with <code class="font-mono">JNLx</code> WAL replay, primary + alternate VolumeHeader sync, Extents Overflow B-tree (&gt;8 extents), and NFD/NFC Unicode compare.
+            </p>
+          </div>
+
+          <!-- APFS -->
+          <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/90 p-5 rounded-2xl border border-slate-200/80 shadow-sm">
+            <div class="tilt-glare"></div>
+            <div class="feature-icon w-10 h-10 bg-violet-50 text-violet-600 border border-violet-100 rounded-xl flex items-center justify-center text-lg mb-3">
+              <i class="fa-brands fa-apple"></i>
+            </div>
+            <h3 class="text-base font-bold text-slate-900">Apple APFS (RO / Encrypted / RW)</h3>
+            <p class="text-slate-600 text-xs mt-1.5 leading-relaxed">
+              Read-Only + encrypted volume password unlock via Apple keybag (PBKDF2 + AES-KW + AES-XTS-128). Optional experimental CoW RW with Time Machine &amp; snapshot hard RO safety guards.
+            </p>
+          </div>
+        </div>
+
+        <div class="reveal-up delay-300 overflow-x-auto rounded-2xl border border-slate-200/80 bg-white shadow-xs">
+          <table class="w-full text-left text-xs">
+            <thead class="bg-slate-50 text-slate-700 border-b border-slate-200">
+              <tr>
+                <th class="px-4 py-2.5 font-semibold">Filesystem</th>
+                <th class="px-4 py-2.5 font-semibold">Read</th>
+                <th class="px-4 py-2.5 font-semibold">Write</th>
+                <th class="px-4 py-2.5 font-semibold">Recovery &amp; Guards</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-slate-100 text-slate-600">
+              <tr>
+                <td class="px-4 py-2.5 font-semibold text-slate-900">Ext4 / Ext3</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5">JBD2 2-pass replay &amp; ordered-mode chunked journal transactions</td>
+              </tr>
+              <tr>
+                <td class="px-4 py-2.5 font-semibold text-slate-900">Ext2</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-amber-600 font-semibold">Opt-in</td>
+                <td class="px-4 py-2.5">Defaults Read-Only; synchronous flush with <code class="font-mono">--allow-unjournaled-rw</code></td>
+              </tr>
+              <tr>
+                <td class="px-4 py-2.5 font-semibold text-slate-900">HFS+ / HFSX</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Journaled</td>
+                <td class="px-4 py-2.5"><code class="font-mono">JNLx</code> WAL replay; unjournaled volumes default Read-Only</td>
+              </tr>
+              <tr>
+                <td class="px-4 py-2.5 font-semibold text-slate-900">APFS (Unencrypted)</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-amber-600 font-semibold">Experimental</td>
+                <td class="px-4 py-2.5">CoW B-trees + 4-step <code class="font-mono">NXSB</code> checkpoint; hard RO lock on Time Machine/snapshots</td>
+              </tr>
+              <tr>
+                <td class="px-4 py-2.5 font-semibold text-slate-900">APFS (Encrypted)</td>
+                <td class="px-4 py-2.5 text-emerald-600 font-semibold">Yes</td>
+                <td class="px-4 py-2.5 text-slate-400">Read-Only</td>
+                <td class="px-4 py-2.5">Password unlock via software keybag (hardware-bound T2/Apple Silicon excluded)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <a href="#features" class="text-center text-slate-400 hover:text-orange-600 transition animate-bounce py-1 md:py-2">
+        <i class="fa-solid fa-chevron-down text-sm"></i>
+      </a>
+    </div>
+  </section>
+
+  <!-- ================= SECTION 4: FEATURES & FOOTER ================= -->
+  <section id="features" class="relative overflow-hidden bg-gradient-to-b from-slate-50 via-orange-50/25 to-amber-50/40 border-t border-slate-200/70">
+    <div class="animate-blob-drift absolute top-12 left-10 w-80 h-80 bg-orange-200/30 rounded-full blur-3xl pointer-events-none"></div>
+    <div class="animate-blob-drift-reverse absolute bottom-16 right-10 w-80 h-80 bg-amber-200/30 rounded-full blur-3xl pointer-events-none"></div>
+
+    <div class="relative z-10 py-20 px-6 max-w-6xl mx-auto">
+      <div class="reveal-up text-center mb-8 md:mb-12">
+        <span class="text-xs font-bold text-orange-600 uppercase tracking-widest">Highlights</span>
+        <h2 class="text-2xl sm:text-3xl md:text-4xl font-extrabold text-slate-900 mt-1">Built for Performance &amp; Safety</h2>
+        <p class="text-slate-500 mt-2 text-xs md:text-sm max-w-2xl mx-auto">Engineered natively for Windows Explorer throughput, clean cancellation, and power-loss resilience</p>
+      </div>
+
+      <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+          <div class="tilt-glare"></div>
+          <div class="feature-icon w-10 h-10 bg-orange-50 text-orange-600 border border-orange-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+            <i class="fa-solid fa-feather-pointed"></i>
+          </div>
+          <h3 class="text-base font-bold text-slate-900 mb-1">Zero Bloat, Static CRT</h3>
+          <p class="text-slate-600 text-xs leading-relaxed">
+            Compiled with <code class="font-mono">+crt-static</code>. No VC++ Redistributable, no .NET runtime, no WSL2, no Electron/WebView2 — just WinFsp.
+          </p>
+        </div>
+
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+          <div class="tilt-glare"></div>
+          <div class="feature-icon w-10 h-10 bg-blue-50 text-blue-600 border border-blue-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+            <i class="fa-solid fa-plug-circle-check"></i>
+          </div>
+          <h3 class="text-base font-bold text-slate-900 mb-1">Persistent Background Mounts</h3>
+          <p class="text-slate-600 text-xs leading-relaxed">
+            Mount workers run detached cleanly: drives stay mounted when you close the app window and automatically reattach when reopened.
+          </p>
+        </div>
+
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+          <div class="tilt-glare"></div>
+          <div class="feature-icon w-10 h-10 bg-emerald-50 text-emerald-600 border border-emerald-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+            <i class="fa-solid fa-gauge-high"></i>
+          </div>
+          <h3 class="text-base font-bold text-slate-900 mb-1">Fast Small-File &amp; Multi-Copy</h3>
+          <p class="text-slate-600 text-xs leading-relaxed">
+            Batched metadata journal commits, extent/dir caching, and fast cancellation keep Explorer copies responsive even across thousands of small files.
+          </p>
+        </div>
+
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-75 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+          <div class="tilt-glare"></div>
+          <div class="feature-icon w-10 h-10 bg-red-50 text-red-600 border border-red-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+            <i class="fa-solid fa-shield-halved"></i>
+          </div>
+          <h3 class="text-base font-bold text-slate-900 mb-1">Hot-Unplug &amp; Crash Watchdog</h3>
+          <p class="text-slate-600 text-xs leading-relaxed">
+            Uses <code class="font-mono">FILE_FLAG_WRITE_THROUGH</code>, volume locking, synchronous flush on handle close, and a 1s USB disconnect watchdog.
+          </p>
+        </div>
+
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-150 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+          <div class="tilt-glare"></div>
+          <div class="feature-icon w-10 h-10 bg-indigo-50 text-indigo-600 border border-indigo-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+            <i class="fa-solid fa-arrows-rotate"></i>
+          </div>
+          <h3 class="text-base font-bold text-slate-900 mb-1">SHA-256 Verified Auto-Update</h3>
+          <p class="text-slate-600 text-xs leading-relaxed">
+            In-app popup alerts when a new release arrives, verifies SHA-256 &amp; MSI signatures, and upgrades cleanly while mounted drives keep running.
+          </p>
+        </div>
+
+        <div data-tilt data-tilt-max="8" data-tilt-scale="1.02" class="reveal-up delay-200 tilt-element feature-card bg-white/85 backdrop-blur-md p-5 sm:p-6 rounded-2xl border border-white shadow-sm">
+          <div class="tilt-glare"></div>
+          <div class="feature-icon w-10 h-10 bg-amber-50 text-amber-600 border border-amber-100 rounded-xl flex items-center justify-center text-lg mb-3.5 shadow-2xs">
+            <i class="fa-solid fa-code-branch"></i>
+          </div>
+          <h3 class="text-base font-bold text-slate-900 mb-1">GPL-3.0 Open Source</h3>
+          <p class="text-slate-600 text-xs leading-relaxed">
+            Modular Rust workspace (<code class="font-mono">core</code>, <code class="font-mono">ext4</code>, <code class="font-mono">hfs</code>, <code class="font-mono">apfs</code>, <code class="font-mono">winfsp</code>, <code class="font-mono">cli</code>, <code class="font-mono">app</code>) licensed under GNU GPL v3.0.
+          </p>
+        </div>
+      </div>
+
+      <!-- Footer -->
+      <footer class="reveal-up delay-200 w-full py-6 mt-12 md:mt-16 border-t border-slate-200/80 flex flex-col sm:flex-row justify-between items-center text-xs text-slate-500 gap-3">
+        <p>© 2026 Cross Disk RS. Developed by <a href="https://github.com/toanbbpro" target="_blank" class="text-slate-700 font-medium hover:text-orange-600 hover:underline transition">toanbbpro</a>.</p>
+        <div class="flex flex-wrap justify-center gap-4 sm:gap-5">
+          <a href="https://toanbbpro.github.io/Cross_Disk_RS/" class="text-orange-600 font-semibold hover:underline">Homepage</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="hover:text-slate-800 transition">GitHub Repo</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/releases" target="_blank" class="hover:text-slate-800 transition">Releases</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE" target="_blank" class="hover:text-slate-800 transition">License (GPL-3.0)</a>
+          <a href="https://github.com/toanbbpro/Cross_Disk_RS/issues" target="_blank" class="hover:text-slate-800 transition">Issues / Feedback</a>
+        </div>
+      </footer>
+    </div>
+  </section>
+
+  <!-- Animations, 3D Tilt, Navigation Dots & Live GitHub Release Fetch -->
+  <script>
+    document.addEventListener('DOMContentLoaded', async () => {
+      // 1. Scroll Reveal
+      const revealElements = document.querySelectorAll('.reveal-up, .reveal-scale');
+      const revealObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting) {
+            entry.target.classList.add('is-visible');
+          }
+        });
+      }, { threshold: 0.12, rootMargin: '0px 0px -30px 0px' });
+      revealElements.forEach(el => revealObserver.observe(el));
+
+      // 2. 3D Tilt & Glare Effect
+      if (window.matchMedia('(pointer: fine)').matches) {
+        document.querySelectorAll('[data-tilt]').forEach(el => {
+          const maxTilt = Number.parseFloat(el.dataset.tiltMax) || 8;
+          const scale = Number.parseFloat(el.dataset.tiltScale) || 1.02;
+          const glare = el.querySelector('.tilt-glare');
+
+          el.addEventListener('mouseenter', () => {
+            el.style.transition = 'transform 0.12s ease-out, box-shadow 0.35s ease, border-color 0.35s ease';
+          });
+          el.addEventListener('mousemove', (e) => {
+            const rect = el.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const y = e.clientY - rect.top;
+            const rotateX = ((y - rect.height / 2) / (rect.height / 2)) * -maxTilt;
+            const rotateY = ((x - rect.width / 2) / (rect.width / 2)) * maxTilt;
+            el.style.transform = `perspective(900px) rotateX(${rotateX.toFixed(2)}deg) rotateY(${rotateY.toFixed(2)}deg) scale3d(${scale}, ${scale}, ${scale})`;
+            if (glare) {
+              glare.style.background = `radial-gradient(circle at ${(x / rect.width) * 100}% ${(y / rect.height) * 100}%, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0) 65%)`;
+            }
+          });
+          el.addEventListener('mouseleave', () => {
+            el.style.transition = 'transform 0.55s cubic-bezier(0.16, 1, 0.3, 1), box-shadow 0.35s ease, border-color 0.35s ease';
+            el.style.transform = 'perspective(900px) rotateX(0deg) rotateY(0deg) scale3d(1, 1, 1)';
+          });
+        });
+      }
+
+      // 3. Snap Mode Toggle (mandatory for first 3 sections, none inside features)
+      const htmlEl = document.documentElement;
+      const supportSection = document.getElementById('support');
+      let snapDisabled = false;
+      function setSnapMode(disabled) {
+        if (disabled === snapDisabled) return;
+        snapDisabled = disabled;
+        htmlEl.style.scrollSnapType = disabled ? 'none' : 'y mandatory';
+      }
+      function getSnapOffThreshold() {
+        return supportSection.offsetTop + supportSection.offsetHeight - window.innerHeight;
+      }
+      function maybeDisableSnap() {
+        if (!snapDisabled && window.scrollY >= getSnapOffThreshold() - 5) {
+          setSnapMode(true);
+        }
+      }
+      window.addEventListener('wheel', (e) => { if (e.deltaY > 0) maybeDisableSnap(); }, { passive: true });
+      window.addEventListener('touchmove', maybeDisableSnap, { passive: true });
+      window.addEventListener('scroll', () => {
+        const header = document.getElementById('main-header');
+        header.classList.toggle('shadow-sm', window.scrollY > 15);
+        if (snapDisabled && window.scrollY < supportSection.offsetTop - 5) {
+          setSnapMode(false);
+        }
+      }, { passive: true });
+      if (window.scrollY >= getSnapOffThreshold() - 5) setSnapMode(true);
+
+      // 4. Navigation Dots & Header Active Link
+      const sections = document.querySelectorAll('.snap-section, #features');
+      const dotNavs = document.querySelectorAll('.dot-nav');
+      const navLinks = document.querySelectorAll('.nav-link');
+      const updateActiveIndicator = (activeId) => {
+        dotNavs.forEach(dot => {
+          const circle = dot.querySelector('.dot-circle');
+          circle.className = dot.dataset.section === activeId
+            ? 'dot-circle w-2 h-5 rounded-full bg-orange-600 ring-4 ring-orange-600/20 transition-all duration-300'
+            : 'dot-circle w-2 h-2 rounded-full bg-slate-300 group-hover:bg-slate-400 transition-all duration-300';
+        });
+        navLinks.forEach(link => {
+          link.classList.toggle('text-orange-600', link.dataset.nav === activeId);
+          link.classList.toggle('font-semibold', link.dataset.nav === activeId);
+        });
+      };
+      const sectionObserver = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+          if (entry.isIntersecting) updateActiveIndicator(entry.target.id);
+        });
+      }, { threshold: 0.25 });
+      sections.forEach(s => sectionObserver.observe(s));
+
+      // 5. Fetch Latest GitHub Release MSI
+      try {
+        const resp = await fetch('https://api.github.com/repos/toanbbpro/Cross_Disk_RS/releases/latest');
+        if (!resp.ok) return;
+        const release = await resp.json();
+        const tag = release.tag_name || '';
+        if (tag) {
+          const badge = document.getElementById('latest-version-badge');
+          if (badge) badge.textContent = `(${tag})`;
+        }
+        const msi = (release.assets || []).find(a => a.name.toLowerCase().endsWith('.msi'));
+        if (msi) {
+          const dl = document.getElementById('dl-msi');
+          const lbl = document.getElementById('label-msi');
+          if (dl) dl.href = msi.browser_download_url;
+          if (lbl) {
+            const mib = msi.size ? ` • ${(msi.size / (1024 * 1024)).toFixed(1)} MiB` : '';
+            lbl.textContent = `CrossDiskRS ${tag}${mib}`;
+          }
+        }
+      } catch (err) {
+        console.error('Could not fetch latest GitHub release:', err);
+      }
+    });
+  </script>
+</body>
+</html>

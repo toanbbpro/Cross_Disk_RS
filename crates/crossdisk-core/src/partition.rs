@@ -25,6 +25,9 @@ pub const GPT_HFS: [u8; 16] = guid_bytes(0x4846_5300, 0x0000, 0x11AA, [0xAA, 0x1
 pub const GPT_CORESTORAGE: [u8; 16] = guid_bytes(0x5374_6F72, 0x6167, 0x11AA, [0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC]);
 pub const GPT_LINUX_FS: [u8; 16] = guid_bytes(0x0FC6_3DAF, 0x8483, 0x4772, [0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4]);
 pub const GPT_EFI_SYSTEM: [u8; 16] = guid_bytes(0xC12A_7328, 0xF81F, 0x11D2, [0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B]);
+pub const GPT_MS_RESERVED: [u8; 16] = guid_bytes(0xE3C9_E316, 0x0B5C, 0x4DB8, [0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE]);
+pub const GPT_MS_BASIC_DATA: [u8; 16] = guid_bytes(0xEBD0_A0A2, 0xB9E5, 0x4433, [0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7]);
+pub const GPT_WIN_RECOVERY: [u8; 16] = guid_bytes(0xDE94_BBA4, 0x06D1, 0x4D40, [0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC]);
 
 pub const fn guid_bytes(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
     let b1 = d1.to_le_bytes();
@@ -160,6 +163,12 @@ fn gpt_type_label(g: &[u8; 16]) -> String {
         "Linux filesystem".into()
     } else if *g == GPT_EFI_SYSTEM {
         "EFI System".into()
+    } else if *g == GPT_MS_RESERVED {
+        "Microsoft Reserved (MSR)".into()
+    } else if *g == GPT_MS_BASIC_DATA {
+        "Basic Data".into()
+    } else if *g == GPT_WIN_RECOVERY {
+        "Windows Recovery".into()
     } else {
         format_guid(g)
     }

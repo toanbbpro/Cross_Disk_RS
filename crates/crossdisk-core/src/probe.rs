@@ -147,6 +147,22 @@ pub fn probe_detailed(dev: &dyn BlockDevice) -> ProbeInfo {
         }
     }
 
+    let unsupported_notes = if buf.len() >= 11 && &buf[3..11] == b"NTFS    " {
+        "NTFS — Not supported"
+    } else if buf.len() >= 11 && &buf[3..11] == b"EXFAT   " {
+        "exFAT — Not supported"
+    } else if buf.len() >= 90 && &buf[82..90] == b"FAT32   " {
+        "FAT32 — Not supported"
+    } else if buf.len() >= 62
+        && (&buf[54..62] == b"FAT16   "
+            || &buf[54..62] == b"FAT12   "
+            || &buf[54..62] == b"FAT     ")
+    {
+        "FAT — Not supported"
+    } else {
+        "Not supported"
+    };
+
     ProbeInfo {
         kind: FsKind::Unknown,
         label: None,
@@ -154,7 +170,7 @@ pub fn probe_detailed(dev: &dyn BlockDevice) -> ProbeInfo {
         encrypted: false,
         read_only_protected: false,
         unjournaled: false,
-        notes: "Unrecognized filesystem".into(),
+        notes: unsupported_notes.into(),
     }
 }
 
@@ -188,5 +204,24 @@ mod tests {
         hfs_raw[1024..1026].copy_from_slice(b"HX");
         let hfs = MemBlockDevice::from_vec(hfs_raw, 512, true);
         assert_eq!(probe(&hfs), FsKind::Hfsx);
+
+        let mut ntfs_raw = vec![0u8; 4096];
+        ntfs_raw[3..11].copy_from_slice(b"NTFS    ");
+        let ntfs = MemBlockDevice::from_vec(ntfs_raw, 512, true);
+        let ntfs_info = probe_detailed(&ntfs);
+        assert_eq!(ntfs_info.kind, FsKind::Unknown);
+        assert_eq!(ntfs_info.notes, "NTFS — Not supported");
+
+        let mut fat32_raw = vec![0u8; 4096];
+        fat32_raw[82..90].copy_from_slice(b"FAT32   ");
+        let fat32 = MemBlockDevice::from_vec(fat32_raw, 512, true);
+        let fat32_info = probe_detailed(&fat32);
+        assert_eq!(fat32_info.kind, FsKind::Unknown);
+        assert_eq!(fat32_info.notes, "FAT32 — Not supported");
+
+        let unknown = MemBlockDevice::new(4096, 512, true);
+        let unknown_info = probe_detailed(&unknown);
+        assert_eq!(unknown_info.kind, FsKind::Unknown);
+        assert_eq!(unknown_info.notes, "Not supported");
     }
 }

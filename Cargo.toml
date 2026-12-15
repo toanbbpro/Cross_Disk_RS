@@ -12,10 +12,11 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/toanbbpro/Cross_Disk_RS"
+homepage = "https://toanbbpro.github.io/Cross_Disk_RS/"
 
 [profile.release]
 lto = true
