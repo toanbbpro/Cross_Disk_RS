@@ -3,6 +3,7 @@
 mod updater;
 mod worker;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -35,6 +36,23 @@ const AUTHOR_URL: &str = "https://github.com/toanbbpro";
 const LICENSE_NAME: &str = "GNU GPL v3.0 (GPL-3.0-only)";
 const LICENSE_URL: &str = "https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE";
 
+const BG_WINDOW: egui::Color32 = egui::Color32::from_rgb(18, 22, 31);
+const BG_TOPBAR: egui::Color32 = egui::Color32::from_rgb(12, 15, 22);
+const BG_CARD: egui::Color32 = egui::Color32::from_rgb(25, 31, 42);
+const BG_CARD_HEADER: egui::Color32 = egui::Color32::from_rgb(19, 25, 36);
+const BG_CONTROL: egui::Color32 = egui::Color32::from_rgb(21, 26, 36);
+const BG_INPUT: egui::Color32 = egui::Color32::from_rgb(13, 17, 25);
+const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(30, 41, 59);
+const BORDER_WIDGET: egui::Color32 = egui::Color32::from_rgb(51, 65, 85);
+const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
+const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
+const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
+const ACCENT_ORANGE: egui::Color32 = egui::Color32::from_rgb(226, 98, 42);
+const ACCENT_BLUE_SEL: egui::Color32 = egui::Color32::from_rgb(27, 70, 116);
+const ACCENT_HOVER: egui::Color32 = egui::Color32::from_rgb(34, 43, 59);
+const ACCENT_FS_GREEN: egui::Color32 = egui::Color32::from_rgb(110, 231, 183);
+const ACCENT_MOUNT_SKY: egui::Color32 = egui::Color32::from_rgb(186, 230, 253);
+
 #[derive(Clone)]
 enum TargetSourceTag {
     PhysicalDisk(u32),
@@ -56,8 +74,56 @@ fn main() -> eframe::Result {
     eframe::run_native(
         &format!("Cross Disk RS v{CURRENT_VERSION}"),
         options,
-        Box::new(|_cc| Ok(Box::new(CrossDiskApp::new()))),
+        Box::new(|cc| {
+            configure_theme(&cc.egui_ctx);
+            Ok(Box::new(CrossDiskApp::new()))
+        }),
     )
+}
+
+fn configure_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::Dark);
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_WINDOW;
+    visuals.window_fill = BG_CARD;
+    visuals.window_stroke = egui::Stroke::new(1.0, BORDER_WIDGET);
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.faint_bg_color = BG_CARD_HEADER;
+    visuals.extreme_bg_color = BG_INPUT;
+    visuals.hyperlink_color = egui::Color32::from_rgb(96, 165, 250);
+    visuals.selection.bg_fill = ACCENT_BLUE_SEL;
+    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 41, 59);
+    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(30, 41, 59);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_WIDGET);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(41, 55, 78);
+    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(41, 55, 78);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(71, 85, 105));
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = ACCENT_BLUE_SEL;
+    visuals.widgets.active.weak_bg_fill = ACCENT_BLUE_SEL;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 189, 248));
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.visuals = visuals;
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    });
 }
 
 #[derive(Clone)]
@@ -136,6 +202,7 @@ struct CrossDiskApp {
     update_popup_dismissed: bool,
     admin_popup_dismissed: bool,
     about_open: bool,
+    collapsed_disks: HashSet<String>,
     logs: Vec<String>,
 }
 
@@ -165,6 +232,7 @@ impl CrossDiskApp {
             update_popup_dismissed: false,
             admin_popup_dismissed: false,
             about_open: false,
+            collapsed_disks: HashSet::new(),
             logs: Vec::new(),
         };
         if !winfsp_ok {
@@ -259,7 +327,7 @@ impl CrossDiskApp {
         }
     }
 
-    fn mounted_drive_for(&self, target: &DiscoveredTarget) -> Option<&str> {
+    fn mounted_info_for(&self, target: &DiscoveredTarget) -> Option<(&str, bool)> {
         let key = target.target_key();
         let fallback_desc = target.source_desc_label();
         self.active_mounts
@@ -268,7 +336,11 @@ impl CrossDiskApp {
                 (!m.target_key.is_empty() && m.target_key == key)
                     || (m.target_key.is_empty() && m.source_desc == fallback_desc)
             })
-            .map(|m| m.drive.as_str())
+            .map(|m| (m.drive.as_str(), m.read_only))
+    }
+
+    fn mounted_drive_for(&self, target: &DiscoveredTarget) -> Option<&str> {
+        self.mounted_info_for(target).map(|(drive, _)| drive)
     }
 
     fn refresh_all(&mut self) {
@@ -537,463 +609,816 @@ impl eframe::App for CrossDiskApp {
             _ => {}
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(format!(
-                    "Cross Disk RS v{CURRENT_VERSION} — APFS / HFS+ / Ext2-4 Mounter"
-                ));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("About").clicked() {
-                        self.about_open = true;
-                    }
-                    let busy = matches!(
-                        upd,
-                        UpdateUiState::Checking
-                            | UpdateUiState::Downloading { .. }
-                            | UpdateUiState::Installing
-                    );
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
-                        .clicked()
-                    {
-                        self.start_update_check();
-                    }
-                    match &upd {
-                        UpdateUiState::Checking => {
-                            ui.spinner();
-                            ui.label("Checking updates...");
-                        }
-                        UpdateUiState::UpToDate => {
-                            ui.weak("Up to date");
-                        }
-                        UpdateUiState::Error(e) => {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(230, 140, 80),
-                                format!("Update check error: {e}"),
-                            );
-                        }
-                        UpdateUiState::Available(rel) if self.update_popup_dismissed => {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new(format!("Update v{}", rel.version))
-                                            .color(egui::Color32::WHITE),
-                                    )
-                                    .fill(egui::Color32::from_rgb(28, 96, 168)),
-                                )
-                                .clicked()
-                            {
-                                self.update_popup_dismissed = false;
-                            }
-                        }
-                        _ => {}
-                    }
-                    if !self.elevated
-                        && self.admin_popup_dismissed
-                        && ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new("Run as Admin")
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .fill(egui::Color32::from_rgb(155, 98, 22)),
-                            )
-                            .clicked()
-                    {
-                        self.admin_popup_dismissed = false;
-                    }
-                });
-            });
-            ui.add_space(4.0);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(BG_WINDOW))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-            if !self.winfsp_ok {
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(120, 30, 30))
-                    .inner_margin(8.0)
+                // Full-width top header bar matching web showcase
+                let top_bar = egui::Frame::NONE
+                    .fill(BG_TOPBAR)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
                     .show(ui, |ui| {
-                        ui.colored_label(egui::Color32::WHITE, WINFSP_MISSING_MSG);
-                    });
-                ui.add_space(4.0);
-            }
+                        ui.horizontal(|ui| {
+                            // Miniature brand concentric disk badge
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(18.0, 18.0),
+                                egui::Sense::hover(),
+                            );
+                            let center = icon_rect.center();
+                            ui.painter().circle_filled(
+                                center,
+                                8.5,
+                                egui::Color32::from_rgb(36, 48, 68),
+                            );
+                            ui.painter().circle_filled(center, 6.5, ACCENT_ORANGE);
+                            ui.painter().circle_filled(
+                                center,
+                                2.4,
+                                egui::Color32::from_rgb(24, 30, 42),
+                            );
 
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Detected Disks & Partitions").strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Refresh").clicked() {
-                        self.refresh_all();
-                    }
-                });
-            });
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Cross Disk RS v{CURRENT_VERSION} — APFS / HFS+ / Ext2-4 Mounter"
+                                ))
+                                .color(egui::Color32::WHITE)
+                                .strong()
+                                .size(15.0),
+                            );
 
-            let targets_height = (ui.available_height() * 0.52).clamp(280.0, 520.0);
-            egui::ScrollArea::vertical()
-                .id_salt("targets_scroll")
-                .min_scrolled_height(targets_height)
-                .max_height(targets_height)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-                    for (i, t) in self.targets.iter().enumerate() {
-                        if let Some(g) = groups.iter_mut().find(|(lbl, _)| lbl == &t.source_label) {
-                            g.1.push(i);
-                        } else {
-                            groups.push((t.source_label.clone(), vec![i]));
-                        }
-                    }
-
-                    for (g_idx, (group_label, indices)) in groups.into_iter().enumerate() {
-                        let supported_cnt = indices
-                            .iter()
-                            .filter(|&&i| self.targets[i].fs_kind != FsKind::Unknown)
-                            .count();
-                        let header_text = if supported_cnt > 0 {
-                            egui::RichText::new(format!(
-                                "{group_label}  ({supported_cnt}/{} supported)",
-                                indices.len()
-                            ))
-                            .strong()
-                        } else {
-                            egui::RichText::new(format!(
-                                "{group_label}  (0/{} supported)",
-                                indices.len()
-                            ))
-                            .weak()
-                        };
-
-                        egui::CollapsingHeader::new(header_text)
-                            .id_salt(("disk_group", g_idx))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                const COL_PART: f32 = 76.0;
-                                const COL_SIZE: f32 = 88.0;
-                                const COL_FS: f32 = 74.0;
-                                const COL_NAME: f32 = 230.0;
-                                const COL_GAP: f32 = 8.0;
-                                const ROW_H: f32 = 22.0;
-
-                                let draw_cell =
-                                    |ui: &mut egui::Ui, w: f32, text: egui::RichText| {
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(w, 18.0),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.set_min_width(w);
-                                                ui.set_max_width(w);
-                                                ui.add(
-                                                    egui::Label::new(text)
-                                                        .truncate()
-                                                        .selectable(false)
-                                                        .sense(egui::Sense::hover()),
-                                                );
-                                            },
-                                        );
-                                    };
-
-                                // Header row
-                                let header_w = ui.available_width().max(560.0);
-                                let (hdr_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(header_w, 20.0),
-                                    egui::Sense::hover(),
-                                );
-                                let hdr_inner = hdr_rect.shrink2(egui::vec2(6.0, 0.0));
-                                let mut hdr_ui = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .max_rect(hdr_inner)
-                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                                );
-                                hdr_ui.spacing_mut().item_spacing.x = COL_GAP;
-                                draw_cell(&mut hdr_ui, COL_PART, egui::RichText::new("Part").strong());
-                                draw_cell(&mut hdr_ui, COL_SIZE, egui::RichText::new("Size").strong());
-                                draw_cell(&mut hdr_ui, COL_FS, egui::RichText::new("FS").strong());
-                                draw_cell(
-                                    &mut hdr_ui,
-                                    COL_NAME,
-                                    egui::RichText::new("Label / Name").strong(),
-                                );
-                                hdr_ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new("Status / Notes").strong(),
-                                    )
-                                    .truncate()
-                                    .selectable(false)
-                                    .sense(egui::Sense::hover()),
-                                );
-
-                                for (row_idx, i) in indices.into_iter().enumerate() {
-                                    let t = &self.targets[i];
-                                    let recognized = t.fs_kind != FsKind::Unknown;
-                                    let mounted_at =
-                                        self.mounted_drive_for(t).map(str::to_string);
-                                    let name_display = if !t.vol_label.is_empty() {
-                                        t.vol_label.clone()
-                                    } else {
-                                        t.part_name.clone()
-                                    };
-
-                                    let row_w = ui.available_width().max(560.0);
-                                    let sense = if recognized {
-                                        egui::Sense::click()
-                                    } else {
-                                        egui::Sense::hover()
-                                    };
-                                    let (row_rect, row_resp) = ui.allocate_exact_size(
-                                        egui::vec2(row_w, ROW_H),
-                                        sense,
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("About").clicked() {
+                                        self.about_open = true;
+                                    }
+                                    let busy = matches!(
+                                        upd,
+                                        UpdateUiState::Checking
+                                            | UpdateUiState::Downloading { .. }
+                                            | UpdateUiState::Installing
                                     );
-                                    if recognized {
-                                        if row_resp.clicked() {
-                                            self.selected_target = Some(i);
+                                    if ui
+                                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                                        .clicked()
+                                    {
+                                        self.start_update_check();
+                                    }
+                                    match &upd {
+                                        UpdateUiState::Checking => {
+                                            ui.spinner();
+                                            ui.label(
+                                                egui::RichText::new("Checking...")
+                                                    .color(TEXT_MUTED)
+                                                    .size(12.0),
+                                            );
                                         }
-                                        if row_resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        UpdateUiState::UpToDate => {
+                                            ui.label(
+                                                egui::RichText::new("Up to date")
+                                                    .color(TEXT_DIM)
+                                                    .size(12.0),
+                                            );
+                                        }
+                                        UpdateUiState::Error(e) => {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 158, 11),
+                                                format!("Update error: {e}"),
+                                            );
+                                        }
+                                        UpdateUiState::Available(rel)
+                                            if self.update_popup_dismissed =>
+                                        {
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(format!(
+                                                            "Update v{}",
+                                                            rel.version
+                                                        ))
+                                                        .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(ACCENT_BLUE_SEL),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.update_popup_dismissed = false;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    if !self.elevated
+                                        && self.admin_popup_dismissed
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new("Run as Admin")
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(egui::Color32::from_rgb(180, 102, 24)),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.admin_popup_dismissed = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.painter().hline(
+                    top_bar.response.rect.x_range(),
+                    top_bar.response.rect.bottom(),
+                    egui::Stroke::new(1.0, BORDER_SUBTLE),
+                );
+
+                // Padded main content area
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        if !self.winfsp_ok {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(90, 24, 30))
+                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(185, 58, 65)))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.colored_label(egui::Color32::WHITE, WINFSP_MISSING_MSG);
+                                });
+                        }
+
+                        // Detected Disks section bar
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Detected Disks & Partitions")
+                                    .color(TEXT_PRIMARY)
+                                    .strong()
+                                    .size(13.5),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("Refresh").clicked() {
+                                        self.refresh_all();
+                                    }
+                                    if self.winfsp_ok {
+                                        ui.label(
+                                            egui::RichText::new("● WinFsp Ready")
+                                                .color(ACCENT_FS_GREEN)
+                                                .size(12.0),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+
+                        let targets_height = (ui.available_height() * 0.50).clamp(240.0, 480.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("targets_scroll")
+                            .min_scrolled_height(targets_height)
+                            .max_height(targets_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+                                for (i, t) in self.targets.iter().enumerate() {
+                                    if let Some(g) =
+                                        groups.iter_mut().find(|(lbl, _)| lbl == &t.source_label)
+                                    {
+                                        g.1.push(i);
+                                    } else {
+                                        groups.push((t.source_label.clone(), vec![i]));
+                                    }
+                                }
+
+                                if groups.is_empty() {
+                                    egui::Frame::NONE
+                                        .fill(BG_CARD)
+                                        .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                        .corner_radius(egui::CornerRadius::same(8))
+                                        .inner_margin(egui::Margin::symmetric(14, 14))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "No disks or images loaded yet.",
+                                                )
+                                                .color(TEXT_MUTED),
+                                            );
+                                        });
+                                }
+
+                                for (g_idx, (group_label, indices)) in
+                                    groups.into_iter().enumerate()
+                                {
+                                    let supported_cnt = indices
+                                        .iter()
+                                        .filter(|&&i| self.targets[i].fs_kind != FsKind::Unknown)
+                                        .count();
+                                    let is_collapsed =
+                                        self.collapsed_disks.contains(&group_label);
+
+                                    // Disk header strip above its rounded table card
+                                    let hdr_bar_w = ui.available_width().max(560.0);
+                                    let (disk_hdr_rect, disk_hdr_resp) = ui.allocate_exact_size(
+                                        egui::vec2(hdr_bar_w, 24.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if disk_hdr_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if disk_hdr_resp.clicked() {
+                                        if is_collapsed {
+                                            self.collapsed_disks.remove(&group_label);
+                                        } else {
+                                            self.collapsed_disks.insert(group_label.clone());
                                         }
                                     }
 
-                                    let selected_now =
-                                        recognized && self.selected_target == Some(i);
-                                    if selected_now {
-                                        ui.painter().rect_filled(
-                                            row_rect,
-                                            4.0,
-                                            ui.visuals().selection.bg_fill,
-                                        );
-                                    } else if recognized && row_resp.hovered() {
-                                        ui.painter().rect_filled(
-                                            row_rect,
-                                            4.0,
-                                            ui.visuals().widgets.hovered.bg_fill,
-                                        );
-                                    } else if row_idx % 2 == 1 {
-                                        ui.painter().rect_filled(
-                                            row_rect,
-                                            2.0,
-                                            ui.visuals().faint_bg_color,
-                                        );
-                                    }
-                                    let row_inner = row_rect.shrink2(egui::vec2(6.0, 0.0));
-                                    let mut row_ui = ui.new_child(
+                                    let mut disk_hdr_ui = ui.new_child(
                                         egui::UiBuilder::new()
-                                            .max_rect(row_inner)
+                                            .max_rect(disk_hdr_rect)
                                             .layout(egui::Layout::left_to_right(
                                                 egui::Align::Center,
                                             )),
                                     );
-                                    row_ui.spacing_mut().item_spacing.x = COL_GAP;
-
-                                    let style_text = |s: &str| -> egui::RichText {
-                                        let rt = egui::RichText::new(s);
-                                        if selected_now {
-                                            rt.color(ui.visuals().selection.stroke.color)
-                                        } else if !recognized {
-                                            rt.weak()
-                                        } else {
-                                            rt
-                                        }
-                                    };
-
-                                    draw_cell(
-                                        &mut row_ui,
-                                        COL_PART,
-                                        style_text(&t.scheme_label),
+                                    disk_hdr_ui.spacing_mut().item_spacing.x = 6.0;
+                                    disk_hdr_ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(if is_collapsed {
+                                                "▶"
+                                            } else {
+                                                "▼"
+                                            })
+                                            .color(TEXT_MUTED)
+                                            .size(10.5),
+                                        )
+                                        .selectable(false)
+                                        .sense(egui::Sense::hover()),
                                     );
-                                    draw_cell(
-                                        &mut row_ui,
-                                        COL_SIZE,
-                                        style_text(&format_size(t.part_len)),
+                                    let (drive_icon_r, _) = disk_hdr_ui.allocate_exact_size(
+                                        egui::vec2(14.0, 12.0),
+                                        egui::Sense::hover(),
                                     );
-                                    let fs_display = if recognized {
-                                        t.fs_kind.as_str()
-                                    } else {
-                                        "-"
-                                    };
-                                    draw_cell(&mut row_ui, COL_FS, style_text(fs_display));
-                                    draw_cell(&mut row_ui, COL_NAME, style_text(&name_display));
+                                    disk_hdr_ui.painter().rect_filled(
+                                        drive_icon_r,
+                                        2.5,
+                                        if supported_cnt > 0 {
+                                            ACCENT_ORANGE
+                                        } else {
+                                            TEXT_DIM
+                                        },
+                                    );
+                                    disk_hdr_ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{group_label}  ({supported_cnt}/{} supported)",
+                                                indices.len()
+                                            ))
+                                            .color(if supported_cnt > 0 {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            })
+                                            .strong()
+                                            .size(12.5),
+                                        )
+                                        .selectable(false)
+                                        .sense(egui::Sense::hover()),
+                                    );
 
-                                    if !recognized {
-                                        row_ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(&t.notes).weak(),
-                                            )
-                                            .truncate()
-                                            .selectable(false)
-                                            .sense(egui::Sense::hover()),
-                                        );
-                                    } else {
-                                        let mut flags = Vec::new();
-                                        if let Some(d) = &mounted_at {
-                                            flags.push(format!("MOUNTED ({d})"));
-                                        }
-                                        if t.read_only_protected {
-                                            flags.push("RO PROTECTED (TM/SNAP)".into());
-                                        }
-                                        if t.unjournaled {
-                                            flags.push("UNJOURNALED".into());
-                                        }
-                                        if t.dirty_journal {
-                                            flags.push("DIRTY JOURNAL".into());
-                                        }
-                                        if t.encrypted {
-                                            flags.push("ENCRYPTED".into());
-                                        }
-                                        let status = if flags.is_empty() {
-                                            t.notes.clone()
-                                        } else {
-                                            format!("{} — {}", flags.join(", "), t.notes)
-                                        };
-                                        let status_rt = if selected_now {
-                                            egui::RichText::new(status)
-                                                .color(ui.visuals().selection.stroke.color)
-                                        } else if mounted_at.is_some() {
-                                            egui::RichText::new(status)
-                                                .color(egui::Color32::from_rgb(100, 210, 120))
-                                        } else {
-                                            egui::RichText::new(status)
-                                        };
-                                        row_ui.add(
-                                            egui::Label::new(status_rt)
-                                                .truncate()
-                                                .selectable(false)
-                                                .sense(egui::Sense::hover()),
-                                        );
+                                    if !is_collapsed {
+                                        egui::Frame::NONE
+                                            .fill(BG_CARD)
+                                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .inner_margin(egui::Margin::same(1))
+                                            .show(ui, |ui| {
+                                                ui.push_id(("disk_card", g_idx), |ui| {
+                                                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                                                    const COL_PART: f32 = 76.0;
+                                                    const COL_SIZE: f32 = 88.0;
+                                                    const COL_FS: f32 = 74.0;
+                                                    const COL_NAME: f32 = 228.0;
+                                                    const COL_GAP: f32 = 8.0;
+                                                    const HDR_H: f32 = 28.0;
+                                                    const ROW_H: f32 = 28.0;
+
+                                                    let draw_cell =
+                                                        |ui: &mut egui::Ui,
+                                                         w: f32,
+                                                         text: egui::RichText| {
+                                                            ui.allocate_ui_with_layout(
+                                                                egui::vec2(w, 20.0),
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_min_width(w);
+                                                                    ui.set_max_width(w);
+                                                                    ui.add(
+                                                                        egui::Label::new(text)
+                                                                            .truncate()
+                                                                            .selectable(false)
+                                                                            .sense(
+                                                                                egui::Sense::hover(
+                                                                                ),
+                                                                            ),
+                                                                    );
+                                                                },
+                                                            );
+                                                        };
+
+                                                    // Card Header Row
+                                                    let header_w = ui.available_width().max(560.0);
+                                                    let (hdr_rect, _) = ui.allocate_exact_size(
+                                                        egui::vec2(header_w, HDR_H),
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        hdr_rect,
+                                                        egui::CornerRadius {
+                                                            nw: 7,
+                                                            ne: 7,
+                                                            sw: 0,
+                                                            se: 0,
+                                                        },
+                                                        BG_CARD_HEADER,
+                                                    );
+                                                    ui.painter().hline(
+                                                        hdr_rect.x_range(),
+                                                        hdr_rect.bottom(),
+                                                        egui::Stroke::new(1.0, BORDER_SUBTLE),
+                                                    );
+
+                                                    let hdr_inner =
+                                                        hdr_rect.shrink2(egui::vec2(12.0, 0.0));
+                                                    let mut hdr_ui = ui.new_child(
+                                                        egui::UiBuilder::new()
+                                                            .max_rect(hdr_inner)
+                                                            .layout(egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            )),
+                                                    );
+                                                    hdr_ui.spacing_mut().item_spacing.x = COL_GAP;
+                                                    let hdr_txt = |s: &str| {
+                                                        egui::RichText::new(s)
+                                                            .color(TEXT_MUTED)
+                                                            .strong()
+                                                            .size(11.5)
+                                                    };
+                                                    draw_cell(&mut hdr_ui, COL_PART, hdr_txt("Part"));
+                                                    draw_cell(&mut hdr_ui, COL_SIZE, hdr_txt("Size"));
+                                                    draw_cell(&mut hdr_ui, COL_FS, hdr_txt("FS"));
+                                                    draw_cell(
+                                                        &mut hdr_ui,
+                                                        COL_NAME,
+                                                        hdr_txt("Label / Name"),
+                                                    );
+                                                    hdr_ui.add(
+                                                        egui::Label::new(hdr_txt("Status / Notes"))
+                                                            .truncate()
+                                                            .selectable(false)
+                                                            .sense(egui::Sense::hover()),
+                                                    );
+
+                                                    let total_rows = indices.len();
+                                                    for (row_idx, i) in
+                                                        indices.into_iter().enumerate()
+                                                    {
+                                                        let t = &self.targets[i];
+                                                        let recognized =
+                                                            t.fs_kind != FsKind::Unknown;
+                                                        let mounted_info = self
+                                                            .mounted_info_for(t)
+                                                            .map(|(d, ro)| (d.to_string(), ro));
+                                                        let name_display = if !t.vol_label.is_empty()
+                                                        {
+                                                            t.vol_label.clone()
+                                                        } else {
+                                                            t.part_name.clone()
+                                                        };
+
+                                                        let row_w = ui.available_width().max(560.0);
+                                                        let sense = if recognized {
+                                                            egui::Sense::click()
+                                                        } else {
+                                                            egui::Sense::hover()
+                                                        };
+                                                        let (row_rect, row_resp) =
+                                                            ui.allocate_exact_size(
+                                                                egui::vec2(row_w, ROW_H),
+                                                                sense,
+                                                            );
+                                                        if recognized {
+                                                            if row_resp.clicked() {
+                                                                self.selected_target = Some(i);
+                                                            }
+                                                            if row_resp.hovered() {
+                                                                ui.ctx().set_cursor_icon(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                            }
+                                                        }
+
+                                                        let is_last = row_idx + 1 == total_rows;
+                                                        let row_cr = if is_last {
+                                                            egui::CornerRadius {
+                                                                nw: 0,
+                                                                ne: 0,
+                                                                sw: 7,
+                                                                se: 7,
+                                                            }
+                                                        } else {
+                                                            egui::CornerRadius::ZERO
+                                                        };
+
+                                                        let selected_now = recognized
+                                                            && self.selected_target == Some(i);
+                                                        if selected_now {
+                                                            ui.painter().rect_filled(
+                                                                row_rect,
+                                                                row_cr,
+                                                                ACCENT_BLUE_SEL,
+                                                            );
+                                                        } else if recognized && row_resp.hovered() {
+                                                            ui.painter().rect_filled(
+                                                                row_rect,
+                                                                row_cr,
+                                                                ACCENT_HOVER,
+                                                            );
+                                                        }
+
+                                                        if row_idx > 0 && !selected_now {
+                                                            ui.painter().hline(
+                                                                row_rect.x_range(),
+                                                                row_rect.top(),
+                                                                egui::Stroke::new(
+                                                                    1.0,
+                                                                    BORDER_SUBTLE,
+                                                                ),
+                                                            );
+                                                        }
+
+                                                        let row_inner =
+                                                            row_rect.shrink2(egui::vec2(12.0, 0.0));
+                                                        let mut row_ui = ui.new_child(
+                                                            egui::UiBuilder::new()
+                                                                .max_rect(row_inner)
+                                                                .layout(
+                                                                    egui::Layout::left_to_right(
+                                                                        egui::Align::Center,
+                                                                    ),
+                                                                ),
+                                                        );
+                                                        row_ui.spacing_mut().item_spacing.x =
+                                                            COL_GAP;
+
+                                                        let style_text = |s: &str| -> egui::RichText {
+                                                            let rt = egui::RichText::new(s);
+                                                            if selected_now {
+                                                                rt.color(egui::Color32::WHITE)
+                                                                    .strong()
+                                                            } else if !recognized {
+                                                                rt.color(TEXT_DIM)
+                                                            } else {
+                                                                rt.color(TEXT_PRIMARY)
+                                                            }
+                                                        };
+
+                                                        draw_cell(
+                                                            &mut row_ui,
+                                                            COL_PART,
+                                                            style_text(&t.scheme_label),
+                                                        );
+                                                        draw_cell(
+                                                            &mut row_ui,
+                                                            COL_SIZE,
+                                                            style_text(&format_size(t.part_len)),
+                                                        );
+                                                        let fs_rt = if recognized {
+                                                            egui::RichText::new(t.fs_kind.as_str())
+                                                                .color(ACCENT_FS_GREEN)
+                                                                .strong()
+                                                        } else {
+                                                            egui::RichText::new("-").color(TEXT_DIM)
+                                                        };
+                                                        draw_cell(&mut row_ui, COL_FS, fs_rt);
+                                                        draw_cell(
+                                                            &mut row_ui,
+                                                            COL_NAME,
+                                                            style_text(&name_display),
+                                                        );
+
+                                                        if !recognized {
+                                                            row_ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&t.notes)
+                                                                        .color(TEXT_DIM),
+                                                                )
+                                                                .truncate()
+                                                                .selectable(false)
+                                                                .sense(egui::Sense::hover()),
+                                                            );
+                                                        } else {
+                                                            let mut flags = Vec::new();
+                                                            if let Some((d, ro)) = &mounted_info {
+                                                                let mode =
+                                                                    if *ro { "RO" } else { "RW" };
+                                                                flags.push(format!(
+                                                                    "Mounted at {d} ({mode})"
+                                                                ));
+                                                            }
+                                                            if t.read_only_protected {
+                                                                flags.push(
+                                                                    "RO PROTECTED (TM/SNAP)".into(),
+                                                                );
+                                                            }
+                                                            if t.unjournaled {
+                                                                flags.push("UNJOURNALED".into());
+                                                            }
+                                                            if t.dirty_journal {
+                                                                flags.push("DIRTY JOURNAL".into());
+                                                            }
+                                                            if t.encrypted {
+                                                                flags.push("ENCRYPTED".into());
+                                                            }
+                                                            let status = if mounted_info.is_some() {
+                                                                flags.join(" — ")
+                                                            } else if flags.is_empty() {
+                                                                t.notes.clone()
+                                                            } else {
+                                                                format!(
+                                                                    "{} — {}",
+                                                                    flags.join(", "),
+                                                                    t.notes
+                                                                )
+                                                            };
+                                                            let status_rt = if selected_now {
+                                                                egui::RichText::new(status).color(
+                                                                    if mounted_info.is_some() {
+                                                                        ACCENT_MOUNT_SKY
+                                                                    } else {
+                                                                        TEXT_PRIMARY
+                                                                    },
+                                                                )
+                                                            } else if mounted_info.is_some() {
+                                                                egui::RichText::new(status)
+                                                                    .color(ACCENT_FS_GREEN)
+                                                            } else {
+                                                                egui::RichText::new(status)
+                                                                    .color(TEXT_MUTED)
+                                                            };
+                                                            row_ui.add(
+                                                                egui::Label::new(status_rt)
+                                                                    .truncate()
+                                                                    .selectable(false)
+                                                                    .sense(egui::Sense::hover()),
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                            });
                                     }
+                                    ui.add_space(6.0);
                                 }
                             });
-                    }
-                });
 
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Drive:");
-                egui::ComboBox::from_id_salt("drive_combo")
-                    .selected_text(&self.selected_drive)
-                    .show_ui(ui, |ui| {
-                        for d in &self.free_drives {
-                            ui.selectable_value(&mut self.selected_drive, d.clone(), d);
+                        // Mount Action Bar Card
+                        egui::Frame::NONE
+                            .fill(BG_CONTROL)
+                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("Drive:").color(TEXT_MUTED));
+                                    egui::ComboBox::from_id_salt("drive_combo")
+                                        .selected_text(&self.selected_drive)
+                                        .show_ui(ui, |ui| {
+                                            for d in &self.free_drives {
+                                                ui.selectable_value(
+                                                    &mut self.selected_drive,
+                                                    d.clone(),
+                                                    d,
+                                                );
+                                            }
+                                        });
+
+                                    let selected_target =
+                                        self.selected_target.and_then(|i| self.targets.get(i));
+                                    if let Some(t) = selected_target {
+                                        match t.fs_kind {
+                                            FsKind::Apfs => {
+                                                if t.read_only_protected {
+                                                    ui.colored_label(
+                                                        egui::Color32::from_rgb(245, 158, 11),
+                                                        "Read-Only (Time Machine / Snapshot protected)",
+                                                    );
+                                                } else if t.encrypted {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "Read-Only (Encrypted APFS)",
+                                                        )
+                                                        .color(TEXT_MUTED),
+                                                    );
+                                                } else {
+                                                    ui.checkbox(
+                                                        &mut self.experimental_apfs_rw,
+                                                        "Experimental APFS RW",
+                                                    );
+                                                }
+                                            }
+                                            FsKind::Unknown => {}
+                                            _ => {
+                                                ui.checkbox(&mut self.mount_rw, "Read-Write");
+                                                if t.unjournaled && self.mount_rw {
+                                                    ui.checkbox(
+                                                        &mut self.allow_unjournaled_rw,
+                                                        "Allow unjournaled RW (power-loss risk)",
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.checkbox(&mut self.open_after_mount, "Open in Explorer");
+
+                                    let already_mounted = selected_target
+                                        .and_then(|t| self.mounted_drive_for(t))
+                                        .map(str::to_string);
+                                    let can_mount = self.winfsp_ok
+                                        && already_mounted.is_none()
+                                        && selected_target
+                                            .is_some_and(|t| t.fs_kind != FsKind::Unknown);
+                                    let btn_label = match &already_mounted {
+                                        Some(d) => format!("Already Mounted ({d})"),
+                                        None => "Mount Selected".into(),
+                                    };
+                                    let mount_btn = if can_mount {
+                                        egui::Button::new(
+                                            egui::RichText::new(btn_label)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(ACCENT_ORANGE)
+                                    } else {
+                                        egui::Button::new(btn_label)
+                                    };
+                                    if ui.add_enabled(can_mount, mount_btn).clicked() {
+                                        self.try_mount_selected(None);
+                                    }
+                                });
+                            });
+
+                        // Mounted Drives Card
+                        let mut unmount_idx = None;
+                        egui::Frame::NONE
+                            .fill(BG_CONTROL)
+                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Mounted Drives")
+                                            .color(TEXT_PRIMARY)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "(drives stay mounted if you close app window)",
+                                        )
+                                        .color(TEXT_DIM)
+                                        .size(12.0),
+                                    );
+                                    if !self.active_mounts.is_empty() {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui.button("Unmount All").clicked() {
+                                                    self.unmount_all();
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                                if !self.active_mounts.is_empty() {
+                                    ui.add_space(4.0);
+                                    egui::Grid::new("mounted_grid")
+                                        .striped(true)
+                                        .min_col_width(70.0)
+                                        .show(ui, |ui| {
+                                            for (i, m) in self.active_mounts.iter().enumerate() {
+                                                ui.label(
+                                                    egui::RichText::new(&m.drive)
+                                                        .color(ACCENT_MOUNT_SKY)
+                                                        .strong(),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&m.fs_name)
+                                                        .color(ACCENT_FS_GREEN),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&m.label)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(if m.read_only {
+                                                        "RO"
+                                                    } else {
+                                                        "RW"
+                                                    })
+                                                    .color(TEXT_MUTED),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&m.source_desc)
+                                                        .color(TEXT_MUTED),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    if ui.button("Open").clicked() {
+                                                        open_url_in_browser(&format!(
+                                                            "{}\\",
+                                                            m.drive
+                                                        ));
+                                                    }
+                                                    if ui.button("Unmount").clicked() {
+                                                        unmount_idx = Some(i);
+                                                    }
+                                                });
+                                                ui.end_row();
+                                            }
+                                        });
+                                }
+                            });
+                        if let Some(i) = unmount_idx {
+                            self.unmount_at(i);
                         }
-                    });
 
-                let selected_target = self.selected_target.and_then(|i| self.targets.get(i));
-                if let Some(t) = selected_target {
-                    match t.fs_kind {
-                        FsKind::Apfs => {
-                            if t.read_only_protected {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(230, 170, 90),
-                                    "Read-Only (Time Machine / Snapshot protected)",
-                                );
-                            } else if t.encrypted {
-                                ui.weak("Read-Only (Encrypted APFS)");
-                            } else {
-                                ui.checkbox(
-                                    &mut self.experimental_apfs_rw,
-                                    "Experimental APFS RW",
-                                );
-                            }
-                        }
-                        FsKind::Unknown => {}
-                        _ => {
-                            ui.checkbox(&mut self.mount_rw, "Read-Write");
-                            if t.unjournaled && self.mount_rw {
-                                ui.checkbox(
-                                    &mut self.allow_unjournaled_rw,
-                                    "Allow unjournaled RW (power-loss risk)",
-                                );
-                            }
-                        }
-                    }
-                }
-                ui.checkbox(&mut self.open_after_mount, "Open in Explorer");
+                        // Image File Bar Card
+                        egui::Frame::NONE
+                            .fill(BG_CONTROL)
+                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("Image file:").color(TEXT_MUTED));
+                                    let reserve_w = if self.image_path_input.trim().is_empty() {
+                                        185.0
+                                    } else {
+                                        245.0
+                                    };
+                                    let input_w = (ui.available_width() - reserve_w).max(160.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.image_path_input)
+                                            .desired_width(input_w)
+                                            .hint_text("Path to .img / .dmg raw partition image"),
+                                    );
+                                    if ui.button("Open image...").clicked()
+                                        && let Some(p) = pick_image_dialog()
+                                    {
+                                        self.image_path_input = p.display().to_string();
+                                        self.refresh_all();
+                                    }
+                                    if !self.image_path_input.trim().is_empty()
+                                        && ui.button("Load").clicked()
+                                    {
+                                        self.refresh_all();
+                                    }
+                                });
+                            });
 
-                let already_mounted = selected_target
-                    .and_then(|t| self.mounted_drive_for(t))
-                    .map(str::to_string);
-                let can_mount = self.winfsp_ok
-                    && already_mounted.is_none()
-                    && selected_target.is_some_and(|t| t.fs_kind != FsKind::Unknown);
-                let btn_label = match &already_mounted {
-                    Some(d) => format!("Already Mounted ({d})"),
-                    None => "Mount Selected".into(),
-                };
-                if ui
-                    .add_enabled(can_mount, egui::Button::new(btn_label))
-                    .clicked()
-                {
-                    self.try_mount_selected(None);
-                }
-            });
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Mounted Drives").strong());
-                ui.weak("(drives stay mounted if you close app window)");
-                if !self.active_mounts.is_empty() && ui.button("Unmount All").clicked() {
-                    self.unmount_all();
-                }
-            });
-            let mut unmount_idx = None;
-            egui::Grid::new("mounted_grid")
-                .striped(true)
-                .min_col_width(80.0)
-                .show(ui, |ui| {
-                    for (i, m) in self.active_mounts.iter().enumerate() {
-                        ui.strong(&m.drive);
-                        ui.label(&m.fs_name);
-                        ui.label(&m.label);
-                        ui.label(if m.read_only { "RO" } else { "RW" });
-                        ui.label(&m.source_desc);
-                        ui.horizontal(|ui| {
-                            if ui.button("Open").clicked() {
-                                open_url_in_browser(&format!("{}\\", m.drive));
-                            }
-                            if ui.button("Unmount").clicked() {
-                                unmount_idx = Some(i);
-                            }
+                        // Collapsible Log Section
+                        egui::CollapsingHeader::new(
+                            egui::RichText::new(format!("Log ({})", self.logs.len()))
+                                .color(TEXT_MUTED)
+                                .strong(),
+                        )
+                        .id_salt("log_section")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .fill(BG_INPUT)
+                                .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(8))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("log_scroll")
+                                        .max_height(100.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            for line in &self.logs {
+                                                ui.monospace(line);
+                                            }
+                                        });
+                                });
                         });
-                        ui.end_row();
-                    }
-                });
-            if let Some(i) = unmount_idx {
-                self.unmount_at(i);
-            }
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("Image file:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.image_path_input)
-                        .desired_width(460.0)
-                        .hint_text("Path to .img / .dmg raw partition image"),
-                );
-                if ui.button("Open image...").clicked()
-                    && let Some(p) = pick_image_dialog()
-                {
-                    self.image_path_input = p.display().to_string();
-                    self.refresh_all();
-                }
-                if !self.image_path_input.trim().is_empty() && ui.button("Load").clicked() {
-                    self.refresh_all();
-                }
-            });
-
-            ui.separator();
-            egui::CollapsingHeader::new(
-                egui::RichText::new(format!("Log ({})", self.logs.len())).strong(),
-            )
-            .id_salt("log_section")
-            .default_open(false)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("log_scroll")
-                    .max_height(100.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.monospace(line);
-                        }
                     });
             });
-        });
 
         let mut modal_action = None;
         if let Some(modal) = &mut self.password_modal {
