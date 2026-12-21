@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+mod i18n;
+mod settings;
 mod updater;
 mod worker;
 
@@ -20,6 +22,7 @@ use crossdisk_winfsp::{
     WINFSP_MISSING_MSG, check_apfs_container_protection, init_winfsp, is_process_elevated,
 };
 use eframe::egui;
+use settings::{AppSettings, Language, ThemeMode};
 use updater::{CURRENT_VERSION, ReleaseAssetInfo, UpdateCheckOutcome};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -35,23 +38,91 @@ const AUTHOR_NAME: &str = "toanbbpro";
 const AUTHOR_URL: &str = "https://github.com/toanbbpro";
 const LICENSE_NAME: &str = "GNU GPL v3.0 (GPL-3.0-only)";
 const LICENSE_URL: &str = "https://github.com/toanbbpro/Cross_Disk_RS/blob/master/LICENSE";
+const WINFSP_DOWNLOAD_URL: &str = "https://winfsp.dev/rel/";
 
-const BG_WINDOW: egui::Color32 = egui::Color32::from_rgb(18, 22, 31);
-const BG_TOPBAR: egui::Color32 = egui::Color32::from_rgb(12, 15, 22);
-const BG_CARD: egui::Color32 = egui::Color32::from_rgb(25, 31, 42);
-const BG_CARD_HEADER: egui::Color32 = egui::Color32::from_rgb(19, 25, 36);
-const BG_CONTROL: egui::Color32 = egui::Color32::from_rgb(21, 26, 36);
-const BG_INPUT: egui::Color32 = egui::Color32::from_rgb(13, 17, 25);
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(30, 41, 59);
-const BORDER_WIDGET: egui::Color32 = egui::Color32::from_rgb(51, 65, 85);
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(226, 232, 240);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(148, 163, 184);
-const TEXT_DIM: egui::Color32 = egui::Color32::from_rgb(100, 116, 139);
-const ACCENT_ORANGE: egui::Color32 = egui::Color32::from_rgb(226, 98, 42);
-const ACCENT_BLUE_SEL: egui::Color32 = egui::Color32::from_rgb(27, 70, 116);
-const ACCENT_HOVER: egui::Color32 = egui::Color32::from_rgb(34, 43, 59);
-const ACCENT_FS_GREEN: egui::Color32 = egui::Color32::from_rgb(110, 231, 183);
-const ACCENT_MOUNT_SKY: egui::Color32 = egui::Color32::from_rgb(186, 230, 253);
+#[derive(Clone, Copy)]
+struct Palette {
+    bg_window: egui::Color32,
+    bg_topbar: egui::Color32,
+    bg_card: egui::Color32,
+    bg_card_header: egui::Color32,
+    bg_control: egui::Color32,
+    bg_input: egui::Color32,
+    border_subtle: egui::Color32,
+    border_widget: egui::Color32,
+    text_title: egui::Color32,
+    text_primary: egui::Color32,
+    text_muted: egui::Color32,
+    text_dim: egui::Color32,
+    accent_orange: egui::Color32,
+    accent_blue_sel: egui::Color32,
+    accent_hover: egui::Color32,
+    accent_fs_green: egui::Color32,
+    accent_mount_sel: egui::Color32,
+    accent_warn: egui::Color32,
+    btn_bg: egui::Color32,
+    btn_hover_bg: egui::Color32,
+    btn_hover_border: egui::Color32,
+    btn_hover_fg: egui::Color32,
+    link_color: egui::Color32,
+}
+
+impl Palette {
+    fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Dark => Self {
+                bg_window: egui::Color32::from_rgb(18, 22, 31),
+                bg_topbar: egui::Color32::from_rgb(12, 15, 22),
+                bg_card: egui::Color32::from_rgb(25, 31, 42),
+                bg_card_header: egui::Color32::from_rgb(19, 25, 36),
+                bg_control: egui::Color32::from_rgb(21, 26, 36),
+                bg_input: egui::Color32::from_rgb(13, 17, 25),
+                border_subtle: egui::Color32::from_rgb(30, 41, 59),
+                border_widget: egui::Color32::from_rgb(51, 65, 85),
+                text_title: egui::Color32::WHITE,
+                text_primary: egui::Color32::from_rgb(226, 232, 240),
+                text_muted: egui::Color32::from_rgb(148, 163, 184),
+                text_dim: egui::Color32::from_rgb(100, 116, 139),
+                accent_orange: egui::Color32::from_rgb(226, 98, 42),
+                accent_blue_sel: egui::Color32::from_rgb(27, 70, 116),
+                accent_hover: egui::Color32::from_rgb(34, 43, 59),
+                accent_fs_green: egui::Color32::from_rgb(110, 231, 183),
+                accent_mount_sel: egui::Color32::from_rgb(186, 230, 253),
+                accent_warn: egui::Color32::from_rgb(245, 158, 11),
+                btn_bg: egui::Color32::from_rgb(30, 41, 59),
+                btn_hover_bg: egui::Color32::from_rgb(41, 55, 78),
+                btn_hover_border: egui::Color32::from_rgb(71, 85, 105),
+                btn_hover_fg: egui::Color32::WHITE,
+                link_color: egui::Color32::from_rgb(96, 165, 250),
+            },
+            ThemeMode::Light => Self {
+                bg_window: egui::Color32::from_rgb(241, 245, 249),
+                bg_topbar: egui::Color32::from_rgb(255, 255, 255),
+                bg_card: egui::Color32::from_rgb(255, 255, 255),
+                bg_card_header: egui::Color32::from_rgb(248, 250, 252),
+                bg_control: egui::Color32::from_rgb(255, 255, 255),
+                bg_input: egui::Color32::from_rgb(248, 250, 252),
+                border_subtle: egui::Color32::from_rgb(226, 232, 240),
+                border_widget: egui::Color32::from_rgb(203, 213, 225),
+                text_title: egui::Color32::from_rgb(15, 23, 42),
+                text_primary: egui::Color32::from_rgb(30, 41, 59),
+                text_muted: egui::Color32::from_rgb(71, 85, 105),
+                text_dim: egui::Color32::from_rgb(148, 163, 184),
+                accent_orange: egui::Color32::from_rgb(226, 98, 42),
+                accent_blue_sel: egui::Color32::from_rgb(29, 78, 216),
+                accent_hover: egui::Color32::from_rgb(239, 246, 255),
+                accent_fs_green: egui::Color32::from_rgb(5, 150, 105),
+                accent_mount_sel: egui::Color32::from_rgb(224, 242, 254),
+                accent_warn: egui::Color32::from_rgb(180, 83, 9),
+                btn_bg: egui::Color32::from_rgb(241, 245, 249),
+                btn_hover_bg: egui::Color32::from_rgb(226, 232, 240),
+                btn_hover_border: egui::Color32::from_rgb(148, 163, 184),
+                btn_hover_fg: egui::Color32::from_rgb(15, 23, 42),
+                link_color: egui::Color32::from_rgb(37, 99, 235),
+            },
+        }
+    }
+}
 
 #[derive(Clone)]
 enum TargetSourceTag {
@@ -71,55 +142,112 @@ fn main() -> eframe::Result {
             .with_icon(Arc::new(build_app_icon())),
         ..Default::default()
     };
+    let initial_settings = AppSettings::load();
     eframe::run_native(
         &format!("Cross Disk RS v{CURRENT_VERSION}"),
         options,
-        Box::new(|cc| {
-            configure_theme(&cc.egui_ctx);
-            Ok(Box::new(CrossDiskApp::new()))
+        Box::new(move |cc| {
+            configure_fonts(&cc.egui_ctx);
+            apply_theme(&cc.egui_ctx, initial_settings.theme);
+            Ok(Box::new(CrossDiskApp::new(initial_settings)))
         }),
     )
 }
 
-fn configure_theme(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_WINDOW;
-    visuals.window_fill = BG_CARD;
-    visuals.window_stroke = egui::Stroke::new(1.0, BORDER_WIDGET);
+fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let prop_candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+    ];
+    for path in prop_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "win_ui".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "win_ui".to_owned());
+            break;
+        }
+    }
+    let mono_candidates = [
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\lucon.ttf",
+    ];
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "win_mono".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, "win_mono".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
+    let p = Palette::for_mode(mode);
+    let (pref, theme, mut visuals) = match mode {
+        ThemeMode::Dark => (
+            egui::ThemePreference::Dark,
+            egui::Theme::Dark,
+            egui::Visuals::dark(),
+        ),
+        ThemeMode::Light => (
+            egui::ThemePreference::Light,
+            egui::Theme::Light,
+            egui::Visuals::light(),
+        ),
+    };
+    ctx.set_theme(pref);
+
+    visuals.panel_fill = p.bg_window;
+    visuals.window_fill = p.bg_card;
+    visuals.window_stroke = egui::Stroke::new(1.0, p.border_widget);
     visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.menu_corner_radius = egui::CornerRadius::same(8);
-    visuals.faint_bg_color = BG_CARD_HEADER;
-    visuals.extreme_bg_color = BG_INPUT;
-    visuals.hyperlink_color = egui::Color32::from_rgb(96, 165, 250);
-    visuals.selection.bg_fill = ACCENT_BLUE_SEL;
+    visuals.faint_bg_color = p.bg_card_header;
+    visuals.extreme_bg_color = p.bg_input;
+    visuals.hyperlink_color = p.link_color;
+    visuals.selection.bg_fill = p.accent_blue_sel;
     visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
 
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.noninteractive.bg_fill = p.bg_card;
+    visuals.widgets.noninteractive.weak_bg_fill = p.bg_card;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.border_subtle);
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
 
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(30, 41, 59);
-    visuals.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(30, 41, 59);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, BORDER_WIDGET);
-    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = p.btn_bg;
+    visuals.widgets.inactive.weak_bg_fill = p.btn_bg;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, p.border_widget);
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0, p.text_primary);
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
 
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(41, 55, 78);
-    visuals.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(41, 55, 78);
-    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(71, 85, 105));
-    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    visuals.widgets.hovered.bg_fill = p.btn_hover_bg;
+    visuals.widgets.hovered.weak_bg_fill = p.btn_hover_bg;
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, p.btn_hover_border);
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0, p.btn_hover_fg);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
 
-    visuals.widgets.active.bg_fill = ACCENT_BLUE_SEL;
-    visuals.widgets.active.weak_bg_fill = ACCENT_BLUE_SEL;
-    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(56, 189, 248));
+    visuals.widgets.active.bg_fill = p.accent_blue_sel;
+    visuals.widgets.active.weak_bg_fill = p.accent_blue_sel;
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0, p.link_color);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
 
-    ctx.style_mut_of(egui::Theme::Dark, |style| {
+    ctx.style_mut_of(theme, |style| {
         style.visuals = visuals;
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -202,17 +330,20 @@ struct CrossDiskApp {
     update_popup_dismissed: bool,
     admin_popup_dismissed: bool,
     about_open: bool,
+    guide_open: bool,
+    settings: AppSettings,
     collapsed_disks: HashSet<String>,
     logs: Vec<String>,
 }
 
 impl CrossDiskApp {
-    fn new() -> Self {
+    fn new(settings: AppSettings) -> Self {
         let winfsp_ok = init_winfsp().is_ok();
         let elevated = is_process_elevated();
         let free_drives = list_free_drive_letters();
         let selected_drive = free_drives.last().cloned().unwrap_or_else(|| "Z:".into());
         let update_state = Arc::new(Mutex::new(UpdateUiState::Checking));
+        let guide_open = !settings.guide_seen;
         let mut app = Self {
             winfsp_ok,
             elevated,
@@ -232,6 +363,8 @@ impl CrossDiskApp {
             update_popup_dismissed: false,
             admin_popup_dismissed: false,
             about_open: false,
+            guide_open,
+            settings,
             collapsed_disks: HashSet::new(),
             logs: Vec::new(),
         };
@@ -609,14 +742,18 @@ impl eframe::App for CrossDiskApp {
             _ => {}
         }
 
+        let p = Palette::for_mode(self.settings.theme);
+        let lang = self.settings.lang;
+        let s = i18n::tr(lang);
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(BG_WINDOW))
+            .frame(egui::Frame::NONE.fill(p.bg_window))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
 
                 // Full-width top header bar matching web showcase
                 let top_bar = egui::Frame::NONE
-                    .fill(BG_TOPBAR)
+                    .fill(p.bg_topbar)
                     .inner_margin(egui::Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -631,7 +768,7 @@ impl eframe::App for CrossDiskApp {
                                 8.5,
                                 egui::Color32::from_rgb(36, 48, 68),
                             );
-                            ui.painter().circle_filled(center, 6.5, ACCENT_ORANGE);
+                            ui.painter().circle_filled(center, 6.5, p.accent_orange);
                             ui.painter().circle_filled(
                                 center,
                                 2.4,
@@ -641,18 +778,22 @@ impl eframe::App for CrossDiskApp {
                             ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Cross Disk RS v{CURRENT_VERSION} — APFS / HFS+ / Ext2-4 Mounter"
+                                    "Cross Disk RS v{CURRENT_VERSION} — {}",
+                                    s.subtitle
                                 ))
-                                .color(egui::Color32::WHITE)
+                                .color(p.text_title)
                                 .strong()
-                                .size(15.0),
+                                .size(14.5),
                             );
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("About").clicked() {
+                                    if ui.button(s.about).clicked() {
                                         self.about_open = true;
+                                    }
+                                    if ui.button(s.guide).clicked() {
+                                        self.guide_open = true;
                                     }
                                     let busy = matches!(
                                         upd,
@@ -661,31 +802,46 @@ impl eframe::App for CrossDiskApp {
                                             | UpdateUiState::Installing
                                     );
                                     if ui
-                                        .add_enabled(!busy, egui::Button::new("Check for Updates"))
+                                        .add_enabled(!busy, egui::Button::new(s.check_updates))
                                         .clicked()
                                     {
                                         self.start_update_check();
+                                    }
+                                    let theme_lbl =
+                                        i18n::theme_button_label(lang, self.settings.theme);
+                                    if ui.button(theme_lbl).clicked() {
+                                        self.settings.theme = self.settings.theme.toggle();
+                                        self.settings.save();
+                                        apply_theme(ui.ctx(), self.settings.theme);
+                                    }
+                                    let lang_lbl = match lang {
+                                        Language::En => "VI",
+                                        Language::Vi => "EN",
+                                    };
+                                    if ui.button(lang_lbl).clicked() {
+                                        self.settings.lang = self.settings.lang.toggle();
+                                        self.settings.save();
                                     }
                                     match &upd {
                                         UpdateUiState::Checking => {
                                             ui.spinner();
                                             ui.label(
-                                                egui::RichText::new("Checking...")
-                                                    .color(TEXT_MUTED)
+                                                egui::RichText::new(s.checking)
+                                                    .color(p.text_muted)
                                                     .size(12.0),
                                             );
                                         }
                                         UpdateUiState::UpToDate => {
                                             ui.label(
-                                                egui::RichText::new("Up to date")
-                                                    .color(TEXT_DIM)
+                                                egui::RichText::new(s.up_to_date)
+                                                    .color(p.text_dim)
                                                     .size(12.0),
                                             );
                                         }
                                         UpdateUiState::Error(e) => {
                                             ui.colored_label(
-                                                egui::Color32::from_rgb(245, 158, 11),
-                                                format!("Update error: {e}"),
+                                                p.accent_warn,
+                                                format!("{}: {e}", s.update_error_prefix),
                                             );
                                         }
                                         UpdateUiState::Available(rel)
@@ -700,7 +856,7 @@ impl eframe::App for CrossDiskApp {
                                                         ))
                                                         .color(egui::Color32::WHITE),
                                                     )
-                                                    .fill(ACCENT_BLUE_SEL),
+                                                    .fill(p.accent_blue_sel),
                                                 )
                                                 .clicked()
                                             {
@@ -714,7 +870,7 @@ impl eframe::App for CrossDiskApp {
                                         && ui
                                             .add(
                                                 egui::Button::new(
-                                                    egui::RichText::new("Run as Admin")
+                                                    egui::RichText::new(s.run_as_admin)
                                                         .color(egui::Color32::WHITE),
                                                 )
                                                 .fill(egui::Color32::from_rgb(180, 102, 24)),
@@ -730,7 +886,7 @@ impl eframe::App for CrossDiskApp {
                 ui.painter().hline(
                     top_bar.response.rect.x_range(),
                     top_bar.response.rect.bottom(),
-                    egui::Stroke::new(1.0, BORDER_SUBTLE),
+                    egui::Stroke::new(1.0, p.border_subtle),
                 );
 
                 // Padded main content area
@@ -741,33 +897,56 @@ impl eframe::App for CrossDiskApp {
 
                         if !self.winfsp_ok {
                             egui::Frame::NONE
-                                .fill(egui::Color32::from_rgb(90, 24, 30))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(185, 58, 65)))
+                                .fill(egui::Color32::from_rgb(120, 28, 34))
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    egui::Color32::from_rgb(200, 64, 72),
+                                ))
                                 .corner_radius(egui::CornerRadius::same(8))
                                 .inner_margin(egui::Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    ui.colored_label(egui::Color32::WHITE, WINFSP_MISSING_MSG);
+                                    ui.horizontal(|ui| {
+                                        ui.colored_label(egui::Color32::WHITE, s.winfsp_missing_msg);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new(s.install_winfsp)
+                                                                .color(egui::Color32::WHITE)
+                                                                .strong(),
+                                                        )
+                                                        .fill(p.accent_orange),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    install_winfsp_interactive();
+                                                }
+                                            },
+                                        );
+                                    });
                                 });
                         }
 
                         // Detected Disks section bar
                         ui.horizontal(|ui| {
                             ui.label(
-                                egui::RichText::new("Detected Disks & Partitions")
-                                    .color(TEXT_PRIMARY)
+                                egui::RichText::new(s.detected_disks)
+                                    .color(p.text_primary)
                                     .strong()
                                     .size(13.5),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Refresh").clicked() {
+                                    if ui.button(s.refresh).clicked() {
                                         self.refresh_all();
                                     }
                                     if self.winfsp_ok {
                                         ui.label(
-                                            egui::RichText::new("● WinFsp Ready")
-                                                .color(ACCENT_FS_GREEN)
+                                            egui::RichText::new(format!("● {}", s.winfsp_ready))
+                                                .color(p.accent_fs_green)
                                                 .size(12.0),
                                         );
                                     }
@@ -796,16 +975,14 @@ impl eframe::App for CrossDiskApp {
 
                                 if groups.is_empty() {
                                     egui::Frame::NONE
-                                        .fill(BG_CARD)
-                                        .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                        .fill(p.bg_card)
+                                        .stroke(egui::Stroke::new(1.0, p.border_subtle))
                                         .corner_radius(egui::CornerRadius::same(8))
                                         .inner_margin(egui::Margin::symmetric(14, 14))
                                         .show(ui, |ui| {
                                             ui.label(
-                                                egui::RichText::new(
-                                                    "No disks or images loaded yet.",
-                                                )
-                                                .color(TEXT_MUTED),
+                                                egui::RichText::new(s.no_disks_loaded)
+                                                    .color(p.text_muted),
                                             );
                                         });
                                 }
@@ -852,7 +1029,7 @@ impl eframe::App for CrossDiskApp {
                                             } else {
                                                 "▼"
                                             })
-                                            .color(TEXT_MUTED)
+                                            .color(p.text_muted)
                                             .size(10.5),
                                         )
                                         .selectable(false)
@@ -866,21 +1043,22 @@ impl eframe::App for CrossDiskApp {
                                         drive_icon_r,
                                         2.5,
                                         if supported_cnt > 0 {
-                                            ACCENT_ORANGE
+                                            p.accent_orange
                                         } else {
-                                            TEXT_DIM
+                                            p.text_dim
                                         },
                                     );
                                     disk_hdr_ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(format!(
-                                                "{group_label}  ({supported_cnt}/{} supported)",
-                                                indices.len()
+                                                "{group_label}  ({supported_cnt}/{} {})",
+                                                indices.len(),
+                                                s.supported_word
                                             ))
                                             .color(if supported_cnt > 0 {
-                                                TEXT_PRIMARY
+                                                p.text_primary
                                             } else {
-                                                TEXT_MUTED
+                                                p.text_muted
                                             })
                                             .strong()
                                             .size(12.5),
@@ -891,18 +1069,18 @@ impl eframe::App for CrossDiskApp {
 
                                     if !is_collapsed {
                                         egui::Frame::NONE
-                                            .fill(BG_CARD)
-                                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                            .fill(p.bg_card)
+                                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
                                             .corner_radius(egui::CornerRadius::same(8))
                                             .inner_margin(egui::Margin::same(1))
                                             .show(ui, |ui| {
                                                 ui.push_id(("disk_card", g_idx), |ui| {
                                                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                                                    const COL_PART: f32 = 76.0;
+                                                    const COL_PART: f32 = 82.0;
                                                     const COL_SIZE: f32 = 88.0;
-                                                    const COL_FS: f32 = 74.0;
-                                                    const COL_NAME: f32 = 228.0;
+                                                    const COL_FS: f32 = 76.0;
+                                                    const COL_NAME: f32 = 224.0;
                                                     const COL_GAP: f32 = 8.0;
                                                     const HDR_H: f32 = 28.0;
                                                     const ROW_H: f32 = 28.0;
@@ -946,12 +1124,12 @@ impl eframe::App for CrossDiskApp {
                                                             sw: 0,
                                                             se: 0,
                                                         },
-                                                        BG_CARD_HEADER,
+                                                        p.bg_card_header,
                                                     );
                                                     ui.painter().hline(
                                                         hdr_rect.x_range(),
                                                         hdr_rect.bottom(),
-                                                        egui::Stroke::new(1.0, BORDER_SUBTLE),
+                                                        egui::Stroke::new(1.0, p.border_subtle),
                                                     );
 
                                                     let hdr_inner =
@@ -964,22 +1142,34 @@ impl eframe::App for CrossDiskApp {
                                                             )),
                                                     );
                                                     hdr_ui.spacing_mut().item_spacing.x = COL_GAP;
-                                                    let hdr_txt = |s: &str| {
-                                                        egui::RichText::new(s)
-                                                            .color(TEXT_MUTED)
+                                                    let hdr_txt = |txt: &str| {
+                                                        egui::RichText::new(txt)
+                                                            .color(p.text_muted)
                                                             .strong()
                                                             .size(11.5)
                                                     };
-                                                    draw_cell(&mut hdr_ui, COL_PART, hdr_txt("Part"));
-                                                    draw_cell(&mut hdr_ui, COL_SIZE, hdr_txt("Size"));
-                                                    draw_cell(&mut hdr_ui, COL_FS, hdr_txt("FS"));
+                                                    draw_cell(
+                                                        &mut hdr_ui,
+                                                        COL_PART,
+                                                        hdr_txt(s.col_part),
+                                                    );
+                                                    draw_cell(
+                                                        &mut hdr_ui,
+                                                        COL_SIZE,
+                                                        hdr_txt(s.col_size),
+                                                    );
+                                                    draw_cell(
+                                                        &mut hdr_ui,
+                                                        COL_FS,
+                                                        hdr_txt(s.col_fs),
+                                                    );
                                                     draw_cell(
                                                         &mut hdr_ui,
                                                         COL_NAME,
-                                                        hdr_txt("Label / Name"),
+                                                        hdr_txt(s.col_name),
                                                     );
                                                     hdr_ui.add(
-                                                        egui::Label::new(hdr_txt("Status / Notes"))
+                                                        egui::Label::new(hdr_txt(s.col_status))
                                                             .truncate()
                                                             .selectable(false)
                                                             .sense(egui::Sense::hover()),
@@ -1042,13 +1232,13 @@ impl eframe::App for CrossDiskApp {
                                                             ui.painter().rect_filled(
                                                                 row_rect,
                                                                 row_cr,
-                                                                ACCENT_BLUE_SEL,
+                                                                p.accent_blue_sel,
                                                             );
                                                         } else if recognized && row_resp.hovered() {
                                                             ui.painter().rect_filled(
                                                                 row_rect,
                                                                 row_cr,
-                                                                ACCENT_HOVER,
+                                                                p.accent_hover,
                                                             );
                                                         }
 
@@ -1058,7 +1248,7 @@ impl eframe::App for CrossDiskApp {
                                                                 row_rect.top(),
                                                                 egui::Stroke::new(
                                                                     1.0,
-                                                                    BORDER_SUBTLE,
+                                                                    p.border_subtle,
                                                                 ),
                                                             );
                                                         }
@@ -1077,15 +1267,15 @@ impl eframe::App for CrossDiskApp {
                                                         row_ui.spacing_mut().item_spacing.x =
                                                             COL_GAP;
 
-                                                        let style_text = |s: &str| -> egui::RichText {
-                                                            let rt = egui::RichText::new(s);
+                                                        let style_text = |txt: &str| -> egui::RichText {
+                                                            let rt = egui::RichText::new(txt);
                                                             if selected_now {
                                                                 rt.color(egui::Color32::WHITE)
                                                                     .strong()
                                                             } else if !recognized {
-                                                                rt.color(TEXT_DIM)
+                                                                rt.color(p.text_dim)
                                                             } else {
-                                                                rt.color(TEXT_PRIMARY)
+                                                                rt.color(p.text_primary)
                                                             }
                                                         };
 
@@ -1100,11 +1290,19 @@ impl eframe::App for CrossDiskApp {
                                                             style_text(&format_size(t.part_len)),
                                                         );
                                                         let fs_rt = if recognized {
+                                                            let fs_color = if selected_now {
+                                                                egui::Color32::from_rgb(
+                                                                    110, 231, 183,
+                                                                )
+                                                            } else {
+                                                                p.accent_fs_green
+                                                            };
                                                             egui::RichText::new(t.fs_kind.as_str())
-                                                                .color(ACCENT_FS_GREEN)
+                                                                .color(fs_color)
                                                                 .strong()
                                                         } else {
-                                                            egui::RichText::new("-").color(TEXT_DIM)
+                                                            egui::RichText::new("-")
+                                                                .color(p.text_dim)
                                                         };
                                                         draw_cell(&mut row_ui, COL_FS, fs_rt);
                                                         draw_cell(
@@ -1114,10 +1312,16 @@ impl eframe::App for CrossDiskApp {
                                                         );
 
                                                         if !recognized {
+                                                            let localized_note =
+                                                                i18n::localize_unsupported_note(
+                                                                    lang, &t.notes,
+                                                                );
                                                             row_ui.add(
                                                                 egui::Label::new(
-                                                                    egui::RichText::new(&t.notes)
-                                                                        .color(TEXT_DIM),
+                                                                    egui::RichText::new(
+                                                                        localized_note,
+                                                                    )
+                                                                    .color(p.text_dim),
                                                                 )
                                                                 .truncate()
                                                                 .selectable(false)
@@ -1126,10 +1330,8 @@ impl eframe::App for CrossDiskApp {
                                                         } else {
                                                             let mut flags = Vec::new();
                                                             if let Some((d, ro)) = &mounted_info {
-                                                                let mode =
-                                                                    if *ro { "RO" } else { "RW" };
-                                                                flags.push(format!(
-                                                                    "Mounted at {d} ({mode})"
+                                                                flags.push(i18n::mounted_at_text(
+                                                                    lang, d, *ro,
                                                                 ));
                                                             }
                                                             if t.read_only_protected {
@@ -1160,17 +1362,17 @@ impl eframe::App for CrossDiskApp {
                                                             let status_rt = if selected_now {
                                                                 egui::RichText::new(status).color(
                                                                     if mounted_info.is_some() {
-                                                                        ACCENT_MOUNT_SKY
+                                                                        p.accent_mount_sel
                                                                     } else {
-                                                                        TEXT_PRIMARY
+                                                                        egui::Color32::WHITE
                                                                     },
                                                                 )
                                                             } else if mounted_info.is_some() {
                                                                 egui::RichText::new(status)
-                                                                    .color(ACCENT_FS_GREEN)
+                                                                    .color(p.accent_fs_green)
                                                             } else {
                                                                 egui::RichText::new(status)
-                                                                    .color(TEXT_MUTED)
+                                                                    .color(p.text_muted)
                                                             };
                                                             row_ui.add(
                                                                 egui::Label::new(status_rt)
@@ -1189,13 +1391,13 @@ impl eframe::App for CrossDiskApp {
 
                         // Mount Action Bar Card
                         egui::Frame::NONE
-                            .fill(BG_CONTROL)
-                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                            .fill(p.bg_control)
+                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(egui::RichText::new("Drive:").color(TEXT_MUTED));
+                                    ui.label(egui::RichText::new(s.drive_label).color(p.text_muted));
                                     egui::ComboBox::from_id_salt("drive_combo")
                                         .selected_text(&self.selected_drive)
                                         .show_ui(ui, |ui| {
@@ -1214,37 +1416,32 @@ impl eframe::App for CrossDiskApp {
                                         match t.fs_kind {
                                             FsKind::Apfs => {
                                                 if t.read_only_protected {
-                                                    ui.colored_label(
-                                                        egui::Color32::from_rgb(245, 158, 11),
-                                                        "Read-Only (Time Machine / Snapshot protected)",
-                                                    );
+                                                    ui.colored_label(p.accent_warn, s.ro_tm_snap);
                                                 } else if t.encrypted {
                                                     ui.label(
-                                                        egui::RichText::new(
-                                                            "Read-Only (Encrypted APFS)",
-                                                        )
-                                                        .color(TEXT_MUTED),
+                                                        egui::RichText::new(s.ro_encrypted_apfs)
+                                                            .color(p.text_muted),
                                                     );
                                                 } else {
                                                     ui.checkbox(
                                                         &mut self.experimental_apfs_rw,
-                                                        "Experimental APFS RW",
+                                                        s.exp_apfs_rw,
                                                     );
                                                 }
                                             }
                                             FsKind::Unknown => {}
                                             _ => {
-                                                ui.checkbox(&mut self.mount_rw, "Read-Write");
+                                                ui.checkbox(&mut self.mount_rw, s.read_write);
                                                 if t.unjournaled && self.mount_rw {
                                                     ui.checkbox(
                                                         &mut self.allow_unjournaled_rw,
-                                                        "Allow unjournaled RW (power-loss risk)",
+                                                        s.allow_unjournaled_rw,
                                                     );
                                                 }
                                             }
                                         }
                                     }
-                                    ui.checkbox(&mut self.open_after_mount, "Open in Explorer");
+                                    ui.checkbox(&mut self.open_after_mount, s.open_in_explorer);
 
                                     let already_mounted = selected_target
                                         .and_then(|t| self.mounted_drive_for(t))
@@ -1254,8 +1451,8 @@ impl eframe::App for CrossDiskApp {
                                         && selected_target
                                             .is_some_and(|t| t.fs_kind != FsKind::Unknown);
                                     let btn_label = match &already_mounted {
-                                        Some(d) => format!("Already Mounted ({d})"),
-                                        None => "Mount Selected".into(),
+                                        Some(d) => i18n::already_mounted_text(lang, d),
+                                        None => s.mount_selected.into(),
                                     };
                                     let mount_btn = if can_mount {
                                         egui::Button::new(
@@ -1263,7 +1460,7 @@ impl eframe::App for CrossDiskApp {
                                                 .color(egui::Color32::WHITE)
                                                 .strong(),
                                         )
-                                        .fill(ACCENT_ORANGE)
+                                        .fill(p.accent_orange)
                                     } else {
                                         egui::Button::new(btn_label)
                                     };
@@ -1276,29 +1473,27 @@ impl eframe::App for CrossDiskApp {
                         // Mounted Drives Card
                         let mut unmount_idx = None;
                         egui::Frame::NONE
-                            .fill(BG_CONTROL)
-                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                            .fill(p.bg_control)
+                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Mounted Drives")
-                                            .color(TEXT_PRIMARY)
+                                        egui::RichText::new(s.mounted_drives)
+                                            .color(p.text_primary)
                                             .strong(),
                                     );
                                     ui.label(
-                                        egui::RichText::new(
-                                            "(drives stay mounted if you close app window)",
-                                        )
-                                        .color(TEXT_DIM)
-                                        .size(12.0),
+                                        egui::RichText::new(s.mounted_drives_note)
+                                            .color(p.text_dim)
+                                            .size(12.0),
                                     );
                                     if !self.active_mounts.is_empty() {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.button("Unmount All").clicked() {
+                                                if ui.button(s.unmount_all).clicked() {
                                                     self.unmount_all();
                                                 }
                                             },
@@ -1314,16 +1509,16 @@ impl eframe::App for CrossDiskApp {
                                             for (i, m) in self.active_mounts.iter().enumerate() {
                                                 ui.label(
                                                     egui::RichText::new(&m.drive)
-                                                        .color(ACCENT_MOUNT_SKY)
+                                                        .color(p.link_color)
                                                         .strong(),
                                                 );
                                                 ui.label(
                                                     egui::RichText::new(&m.fs_name)
-                                                        .color(ACCENT_FS_GREEN),
+                                                        .color(p.accent_fs_green),
                                                 );
                                                 ui.label(
                                                     egui::RichText::new(&m.label)
-                                                        .color(TEXT_PRIMARY),
+                                                        .color(p.text_primary),
                                                 );
                                                 ui.label(
                                                     egui::RichText::new(if m.read_only {
@@ -1331,20 +1526,20 @@ impl eframe::App for CrossDiskApp {
                                                     } else {
                                                         "RW"
                                                     })
-                                                    .color(TEXT_MUTED),
+                                                    .color(p.text_muted),
                                                 );
                                                 ui.label(
                                                     egui::RichText::new(&m.source_desc)
-                                                        .color(TEXT_MUTED),
+                                                        .color(p.text_muted),
                                                 );
                                                 ui.horizontal(|ui| {
-                                                    if ui.button("Open").clicked() {
+                                                    if ui.button(s.open_btn).clicked() {
                                                         open_url_in_browser(&format!(
                                                             "{}\\",
                                                             m.drive
                                                         ));
                                                     }
-                                                    if ui.button("Unmount").clicked() {
+                                                    if ui.button(s.unmount_btn).clicked() {
                                                         unmount_idx = Some(i);
                                                     }
                                                 });
@@ -1359,32 +1554,32 @@ impl eframe::App for CrossDiskApp {
 
                         // Image File Bar Card
                         egui::Frame::NONE
-                            .fill(BG_CONTROL)
-                            .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                            .fill(p.bg_control)
+                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
                             .corner_radius(egui::CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(12, 8))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("Image file:").color(TEXT_MUTED));
+                                    ui.label(egui::RichText::new(s.image_file).color(p.text_muted));
                                     let reserve_w = if self.image_path_input.trim().is_empty() {
-                                        185.0
+                                        195.0
                                     } else {
-                                        245.0
+                                        255.0
                                     };
                                     let input_w = (ui.available_width() - reserve_w).max(160.0);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.image_path_input)
                                             .desired_width(input_w)
-                                            .hint_text("Path to .img / .dmg raw partition image"),
+                                            .hint_text(s.image_hint),
                                     );
-                                    if ui.button("Open image...").clicked()
-                                        && let Some(p) = pick_image_dialog()
+                                    if ui.button(s.open_image_btn).clicked()
+                                        && let Some(path) = pick_image_dialog()
                                     {
-                                        self.image_path_input = p.display().to_string();
+                                        self.image_path_input = path.display().to_string();
                                         self.refresh_all();
                                     }
                                     if !self.image_path_input.trim().is_empty()
-                                        && ui.button("Load").clicked()
+                                        && ui.button(s.load_btn).clicked()
                                     {
                                         self.refresh_all();
                                     }
@@ -1393,16 +1588,16 @@ impl eframe::App for CrossDiskApp {
 
                         // Collapsible Log Section
                         egui::CollapsingHeader::new(
-                            egui::RichText::new(format!("Log ({})", self.logs.len()))
-                                .color(TEXT_MUTED)
+                            egui::RichText::new(format!("{} ({})", s.log_label, self.logs.len()))
+                                .color(p.text_muted)
                                 .strong(),
                         )
                         .id_salt("log_section")
                         .default_open(false)
                         .show(ui, |ui| {
                             egui::Frame::NONE
-                                .fill(BG_INPUT)
-                                .stroke(egui::Stroke::new(1.0, BORDER_SUBTLE))
+                                .fill(p.bg_input)
+                                .stroke(egui::Stroke::new(1.0, p.border_subtle))
                                 .corner_radius(egui::CornerRadius::same(6))
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
@@ -1422,17 +1617,17 @@ impl eframe::App for CrossDiskApp {
 
         let mut modal_action = None;
         if let Some(modal) = &mut self.password_modal {
-            egui::Window::new("APFS Encrypted Volume Password")
+            egui::Window::new(s.pw_title)
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(format!("Enter password to mount onto {}:", modal.drive));
+                    ui.label(i18n::pw_prompt_text(lang, &modal.drive));
                     ui.add(egui::TextEdit::singleline(&mut modal.password).password(true));
                     ui.horizontal(|ui| {
-                        if ui.button("Unlock & Mount").clicked() {
+                        if ui.button(s.pw_unlock_mount).clicked() {
                             modal_action = Some(Some(modal.password.clone()));
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(s.cancel_btn).clicked() {
                             modal_action = Some(None);
                         }
                     });
@@ -1451,35 +1646,25 @@ impl eframe::App for CrossDiskApp {
         if admin_popup_showing {
             let mut open = true;
             let mut dismiss = false;
-            egui::Window::new("Administrator Privileges Required")
+            egui::Window::new(s.admin_title)
                 .open(&mut open)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
                 .resizable(false)
-                .default_width(430.0)
+                .default_width(440.0)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        egui::RichText::new("Cross Disk RS is not running as Administrator.")
-                            .strong()
-                            .size(15.0),
-                    );
+                    ui.label(egui::RichText::new(s.admin_heading).strong().size(15.0));
                     ui.add_space(6.0);
-                    ui.label("Why Administrator privileges are needed:");
-                    ui.label(
-                        "• Windows restricts raw access to physical disks and partitions (\\\\.\\PhysicalDrive*).",
-                    );
-                    ui.label(
-                        "• Without Admin rights, physical Ext2/3/4, APFS, and HFS+ drives/partitions cannot be detected or mounted.",
-                    );
-                    ui.label(
-                        "• Without Admin rights, only .img / .dmg disk image files can be opened.",
-                    );
+                    ui.label(s.admin_why);
+                    ui.label(s.admin_b1);
+                    ui.label(s.admin_b2);
+                    ui.label(s.admin_b3);
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    egui::RichText::new("Restart as Administrator")
+                                    egui::RichText::new(s.admin_restart_btn)
                                         .color(egui::Color32::WHITE),
                                 )
                                 .fill(egui::Color32::from_rgb(175, 110, 24)),
@@ -1488,7 +1673,7 @@ impl eframe::App for CrossDiskApp {
                         {
                             restart_elevated();
                         }
-                        if ui.button("Continue Without Admin (Images Only)").clicked() {
+                        if ui.button(s.admin_continue_btn).clicked() {
                             dismiss = true;
                         }
                     });
@@ -1498,9 +1683,110 @@ impl eframe::App for CrossDiskApp {
             }
         }
 
+        let guide_popup_showing = self.guide_open && !admin_popup_showing;
+        if guide_popup_showing {
+            let mut open = true;
+            let mut done_clicked = false;
+            let mut switch_lang: Option<Language> = None;
+            egui::Window::new(s.guide_title)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .collapsible(false)
+                .resizable(false)
+                .default_width(470.0)
+                .show(ui.ctx(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(s.guide_heading)
+                                .color(p.text_title)
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .selectable_label(lang == Language::Vi, "Tiếng Việt")
+                                .clicked()
+                            {
+                                switch_lang = Some(Language::Vi);
+                            }
+                            if ui
+                                .selectable_label(lang == Language::En, "English")
+                                .clicked()
+                            {
+                                switch_lang = Some(Language::En);
+                            }
+                        });
+                    });
+                    ui.label(egui::RichText::new(s.guide_intro).color(p.text_muted));
+                    ui.add_space(8.0);
+
+                    let steps = [
+                        (s.guide_s1_title, s.guide_s1_body),
+                        (s.guide_s2_title, s.guide_s2_body),
+                        (s.guide_s3_title, s.guide_s3_body),
+                        (s.guide_s4_title, s.guide_s4_body),
+                    ];
+                    for (title, body) in steps {
+                        egui::Frame::NONE
+                            .fill(p.bg_card_header)
+                            .stroke(egui::Stroke::new(1.0, p.border_subtle))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .color(p.accent_orange)
+                                        .strong()
+                                        .size(13.0),
+                                );
+                                ui.label(
+                                    egui::RichText::new(body)
+                                        .color(p.text_primary)
+                                        .size(12.0),
+                                );
+                            });
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(6.0);
+                    ui.vertical_centered(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(s.guide_got_it)
+                                        .color(egui::Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(p.accent_orange)
+                                .min_size(egui::vec2(160.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            done_clicked = true;
+                        }
+                    });
+                });
+            if let Some(new_lang) = switch_lang
+                && new_lang != self.settings.lang
+            {
+                self.settings.lang = new_lang;
+                self.settings.save();
+            }
+            if !open || done_clicked {
+                self.guide_open = false;
+                if !self.settings.guide_seen {
+                    self.settings.guide_seen = true;
+                    self.settings.save();
+                }
+            }
+        }
+
         match &upd {
             UpdateUiState::Available(rel)
-                if !self.update_popup_dismissed && !admin_popup_showing =>
+                if !self.update_popup_dismissed
+                    && !admin_popup_showing
+                    && !guide_popup_showing =>
             {
                 let mut open = true;
                 let mut start_download = false;
@@ -1510,7 +1796,7 @@ impl eframe::App for CrossDiskApp {
                 } else {
                     String::new()
                 };
-                egui::Window::new("Update Available")
+                egui::Window::new(s.upd_avail_title)
                     .open(&mut open)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .collapsible(false)
@@ -1518,34 +1804,35 @@ impl eframe::App for CrossDiskApp {
                     .default_width(390.0)
                     .show(ui.ctx(), |ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Cross Disk RS v{} is available!{size_mib}",
-                                rel.version
+                            egui::RichText::new(i18n::update_available_heading(
+                                lang,
+                                &rel.version,
+                                &size_mib,
                             ))
                             .strong()
                             .size(15.0),
                         );
                         ui.add_space(4.0);
-                        ui.weak(format!("Current version: v{CURRENT_VERSION}"));
-                        ui.label("Mounted drives stay active during the upgrade.");
+                        ui.weak(format!("{} v{CURRENT_VERSION}", s.upd_current_ver));
+                        ui.label(s.upd_active_note);
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("Update & Restart Now")
+                                        egui::RichText::new(s.upd_now_btn)
                                             .color(egui::Color32::WHITE),
                                     )
-                                    .fill(egui::Color32::from_rgb(28, 96, 168)),
+                                    .fill(p.accent_blue_sel),
                                 )
                                 .clicked()
                             {
                                 start_download = true;
                             }
-                            if ui.button("Release Notes").clicked() {
+                            if ui.button(s.release_notes_btn).clicked() {
                                 open_url_in_browser(&rel.html_url);
                             }
-                            if ui.button("Later").clicked() {
+                            if ui.button(s.later_btn).clicked() {
                                 dismiss = true;
                             }
                         });
@@ -1564,14 +1851,14 @@ impl eframe::App for CrossDiskApp {
                 } else {
                     0.0
                 };
-                egui::Window::new("Downloading Update")
+                egui::Window::new(s.upd_downloading_title)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .collapsible(false)
                     .resizable(false)
                     .default_width(390.0)
                     .show(ui.ctx(), |ui| {
                         ui.label(format!(
-                            "Downloading {} ({:.2} / {:.2} MiB)...",
+                            "{} ({:.2} / {:.2} MiB)...",
                             release.msi_name,
                             done as f64 / (1024.0 * 1024.0),
                             total as f64 / (1024.0 * 1024.0)
@@ -1581,7 +1868,7 @@ impl eframe::App for CrossDiskApp {
                     });
             }
             UpdateUiState::Installing => {
-                egui::Window::new("Installing Update")
+                egui::Window::new(s.upd_installing_title)
                     .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                     .collapsible(false)
                     .resizable(false)
@@ -1589,7 +1876,7 @@ impl eframe::App for CrossDiskApp {
                     .show(ui.ctx(), |ui| {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Launching installer and restarting Cross Disk RS...");
+                            ui.label(s.upd_installing_msg);
                         });
                     });
             }
@@ -1599,7 +1886,7 @@ impl eframe::App for CrossDiskApp {
         if self.about_open {
             let mut open = true;
             let mut close_clicked = false;
-            egui::Window::new("About Cross Disk RS")
+            egui::Window::new(s.about_title)
                 .open(&mut open)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .collapsible(false)
@@ -1607,19 +1894,17 @@ impl eframe::App for CrossDiskApp {
                 .default_width(400.0)
                 .show(ui.ctx(), |ui| {
                     ui.label(egui::RichText::new("Cross Disk RS").strong().size(16.0));
-                    ui.label(
-                        "Pure-Rust APFS / HFS+ / Ext2-4 driver & mounter for Windows (via WinFsp).",
-                    );
+                    ui.label(s.about_desc);
                     ui.add_space(8.0);
                     egui::Grid::new("about_info_grid")
                         .num_columns(2)
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
-                            ui.strong("Version:");
+                            ui.strong(s.about_version);
                             ui.label(format!("v{CURRENT_VERSION}"));
                             ui.end_row();
 
-                            ui.strong("Author:");
+                            ui.strong(s.about_author);
                             if ui
                                 .link(AUTHOR_NAME)
                                 .on_hover_text(AUTHOR_URL)
@@ -1629,17 +1914,17 @@ impl eframe::App for CrossDiskApp {
                             }
                             ui.end_row();
 
-                            ui.strong("Homepage:");
+                            ui.strong(s.about_homepage);
                             if ui
                                 .link(HOMEPAGE_URL)
-                                .on_hover_text("Open project website in browser")
+                                .on_hover_text(s.about_homepage_hover)
                                 .clicked()
                             {
                                 open_url_in_browser(HOMEPAGE_URL);
                             }
                             ui.end_row();
 
-                            ui.strong("License:");
+                            ui.strong(s.about_license);
                             if ui
                                 .link(LICENSE_NAME)
                                 .on_hover_text(LICENSE_URL)
@@ -1652,7 +1937,7 @@ impl eframe::App for CrossDiskApp {
                     ui.add_space(10.0);
                     ui.vertical_centered(|ui| {
                         if ui
-                            .add(egui::Button::new("Close").min_size(egui::vec2(96.0, 26.0)))
+                            .add(egui::Button::new(s.close_btn).min_size(egui::vec2(96.0, 26.0)))
                             .clicked()
                         {
                             close_clicked = true;
@@ -1663,6 +1948,35 @@ impl eframe::App for CrossDiskApp {
                 self.about_open = false;
             }
         }
+    }
+}
+
+fn install_winfsp_interactive() {
+    let winget_ok = std::process::Command::new("winget")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if winget_ok {
+        let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new("cmd.exe").encode_wide().chain(Some(0)).collect();
+        let args: Vec<u16> = OsStr::new(
+            "/k winget install --id WinFsp.WinFsp -e --accept-package-agreements --accept-source-agreements & echo. & echo Restart Cross Disk RS after WinFsp installation completes.",
+        )
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+        unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                args.as_ptr(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    } else {
+        open_url_in_browser(WINFSP_DOWNLOAD_URL);
     }
 }
 

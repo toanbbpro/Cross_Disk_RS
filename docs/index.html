@@ -359,7 +359,7 @@
 
         <div class="reveal-up delay-300 mt-5 md:mt-7 flex flex-wrap justify-center items-center gap-3">
           <a href="#download" class="btn-shimmer inline-flex items-center gap-2.5 px-6 py-3 bg-orange-600 hover:bg-orange-700 text-white text-sm font-semibold rounded-xl shadow-lg shadow-orange-500/25 transition-all duration-300 hover:scale-[1.04] hover:shadow-xl hover:shadow-orange-500/35 active:scale-95">
-            <i class="fa-solid fa-download animate-bounce"></i> Download Windows MSI
+            <i class="fa-solid fa-download animate-bounce"></i> Download Windows Setup
           </a>
           <a href="https://github.com/toanbbpro/Cross_Disk_RS" target="_blank" class="inline-flex items-center gap-2 px-5 py-3 bg-white/90 dark:bg-slate-900/90 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 text-sm font-semibold rounded-xl shadow-xs transition-all duration-300 hover:scale-[1.02] active:scale-95">
             <i class="fa-brands fa-github text-base"></i> View Source
@@ -440,12 +440,12 @@
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
-          <!-- Windows MSI -->
+          <!-- Windows Setup Bundle (auto-installs WinFsp if missing) -->
           <a id="dl-msi" href="https://github.com/toanbbpro/Cross_Disk_RS/releases/latest" target="_blank" class="reveal-up delay-75 platform-btn flex items-center gap-3.5 p-4 bg-slate-950 dark:bg-slate-900/90 hover:bg-slate-900 dark:hover:bg-slate-800 border border-slate-800 dark:border-slate-700/80 hover:border-orange-500/70 rounded-xl text-white shadow-md hover:shadow-xl">
             <i class="platform-icon fa-brands fa-windows text-orange-400 text-2xl flex-shrink-0"></i>
             <div class="text-left flex flex-col justify-center">
-              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">WINDOWS x64 INSTALLER</span>
-              <span id="label-msi" class="text-sm font-bold text-white tracking-tight leading-none mt-1">CrossDiskRS (.msi)</span>
+              <span class="text-[10px] uppercase tracking-wider text-neutral-300 font-semibold leading-tight">WINDOWS x64 SETUP (INCLUDES WINFSP CHECK)</span>
+              <span id="label-msi" class="text-sm font-bold text-white tracking-tight leading-none mt-1">CrossDiskRS Setup (.exe)</span>
             </div>
           </a>
 
@@ -830,14 +830,18 @@
           const badge = document.getElementById('latest-version-badge');
           if (badge) badge.textContent = `(${tag})`;
         }
-        const msi = (release.assets || []).find(a => a.name.toLowerCase().endsWith('.msi'));
-        if (msi) {
+        const assets = release.assets || [];
+        const setupAsset =
+          assets.find(a => a.name.toLowerCase().endsWith('-setup.exe')) ||
+          assets.find(a => a.name.toLowerCase().endsWith('.msi'));
+        if (setupAsset) {
           const dl = document.getElementById('dl-msi');
           const lbl = document.getElementById('label-msi');
-          if (dl) dl.href = msi.browser_download_url;
+          if (dl) dl.href = setupAsset.browser_download_url;
           if (lbl) {
-            const mib = msi.size ? ` • ${(msi.size / (1024 * 1024)).toFixed(1)} MiB` : '';
-            lbl.textContent = `CrossDiskRS ${tag}${mib}`;
+            const mib = setupAsset.size ? ` • ${(setupAsset.size / (1024 * 1024)).toFixed(1)} MiB` : '';
+            const kind = setupAsset.name.toLowerCase().endsWith('.exe') ? 'Setup' : 'MSI';
+            lbl.textContent = `CrossDiskRS ${tag} ${kind}${mib}`;
           }
         }
       } catch (err) {

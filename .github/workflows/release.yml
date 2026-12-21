@@ -55,6 +55,8 @@ jobs:
           $env:PATH = "$toolsDir;$env:PATH"
           wix --version
           wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.BootstrapperApplications.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
 
       - name: Run unit & core tests
         env:
@@ -64,7 +66,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace --locked
 
-      - name: Smoke test, build MSI setup & package release assets
+      - name: Smoke test, build MSI & Burn bundle setup
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -83,15 +85,37 @@ jobs:
           New-Item -ItemType Directory -Force release_assets | Out-Null
 
           $msiName = "CrossDiskRS-$tag-x64.msi"
+          $msiPath = "release_assets\$msiName"
           wix build .\installer\CrossDiskRS.wxs `
             -arch x64 `
-            -ext WixToolset.UI.wixext `
+            -ext WixToolset.UI.wixext/5.0.2 `
             -d Version=$verClean `
             -d BinDir=target\release `
             -d RepoRoot=. `
-            -o "release_assets\$msiName"
+            -o "$msiPath"
           if ($LASTEXITCODE -ne 0) {
-            throw "wix build failed with exit code $LASTEXITCODE"
+            throw "wix build MSI failed with exit code $LASTEXITCODE"
+          }
+
+          $winfspMsi = Join-Path $env:RUNNER_TEMP "winfsp-2.2.26323.msi"
+          Invoke-WebRequest -Uri "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi" -OutFile $winfspMsi -UseBasicParsing
+          $wfHash = (Get-FileHash $winfspMsi -Algorithm SHA256).Hash
+          if ($wfHash -ne "36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19") {
+            throw "Unexpected WinFsp MSI SHA-256: $wfHash"
+          }
+
+          $bundleName = "CrossDiskRS-$tag-x64-Setup.exe"
+          wix build .\installer\CrossDiskRS.Bundle.wxs `
+            -arch x64 `
+            -ext WixToolset.BootstrapperApplications.wixext/5.0.2 `
+            -ext WixToolset.Util.wixext/5.0.2 `
+            -d Version=$verClean `
+            -d RepoRoot=. `
+            -d WinFspMsi="$winfspMsi" `
+            -d AppMsi="$msiPath" `
+            -o "release_assets\$bundleName"
+          if ($LASTEXITCODE -ne 0) {
+            throw "wix build Bundle failed with exit code $LASTEXITCODE"
           }
           Remove-Item -Force release_assets\*.wixpdb -ErrorAction SilentlyContinue
 
@@ -100,7 +124,9 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release_assets/*.msi
+          files: |
+            release_assets/*.msi
+            release_assets/*-Setup.exe
           generate_release_notes: true
           fail_on_unmatched_files: true
 

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Bundle Name="Cross Disk RS"
+          Manufacturer="Cross Disk RS"
+          Version="$(var.Version)"
+          UpgradeCode="E4B7C2D9-8A13-4E56-9F21-7C3D5E8A1B02"
+          IconSourceFile="$(var.RepoRoot)\installer\icon.ico"
+          AboutUrl="https://toanbbpro.github.io/Cross_Disk_RS/"
+          HelpUrl="https://github.com/toanbbpro/Cross_Disk_RS">
+
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication
+          Theme="rtfLicense"
+          LicenseFile="$(var.RepoRoot)\installer\license.rtf"
+          ShowVersion="yes" />
+    </BootstrapperApplication>
+
+    <!-- Detect WinFsp in both WOW6432Node (default WinFsp key) and native 64-bit hive -->
+    <util:RegistrySearch Id="WinFspInstallDir32"
+                         Root="HKLM"
+                         Key="SOFTWARE\WinFsp"
+                         Value="InstallDir"
+                         Variable="WinFspDir32"
+                         Result="exists"
+                         Bitness="always32" />
+    <util:RegistrySearch Id="WinFspInstallDir64"
+                         Root="HKLM"
+                         Key="SOFTWARE\WinFsp"
+                         Value="InstallDir"
+                         Variable="WinFspDir64"
+                         Result="exists"
+                         Bitness="always64" />
+
+    <Chain>
+      <!-- Automatically install WinFsp only when not already present on the machine.
+           Marked Permanent="yes" so uninstalling Cross Disk RS never breaks other WinFsp apps. -->
+      <MsiPackage Id="WinFspMsi"
+                  SourceFile="$(var.WinFspMsi)"
+                  Compressed="yes"
+                  Vital="yes"
+                  Permanent="yes"
+                  InstallCondition="NOT WinFspDir32 AND NOT WinFspDir64" />
+
+      <!-- Main Cross Disk RS application MSI -->
+      <MsiPackage Id="CrossDiskRSMsi"
+                  SourceFile="$(var.AppMsi)"
+                  Compressed="yes"
+                  Vital="yes" />
+    </Chain>
+  </Bundle>
+</Wix>
